@@ -81,7 +81,7 @@ export class BaileysDriver extends EventEmitter {
     clearTimeout(this.reconnectTimer);
     if (method === 'code') {
       const digits = String(phone || '').replace(/\D/g, '');
-      if (digits.length < 8) throw new Error('Enter the full phone number with country code, digits only (e.g. 60123456789).');
+      if (digits.length < 10 || digits.startsWith('0')) throw new Error('Include the country code: Hong Kong 852 + 8 digits (e.g. 85291234567), Malaysia 60 + number without the first 0 (e.g. 60123456789).');
       this.pairingPhone = digits;
       this.pairingRequested = false;
     } else {
@@ -96,6 +96,10 @@ export class BaileysDriver extends EventEmitter {
       }
       this.#teardown();
     }
+    // A new link must start from clean keys. Leftovers from an earlier, unfinished
+    // QR or pairing-code attempt make WhatsApp reject the connection (401).
+    // A fully linked login (hasSession) is kept, so "Reconnect" never needs a new scan.
+    if (!this.hasSession()) this.#wipeAuth();
     this.manualStop = false;
     await this.#start();
   }
@@ -242,6 +246,15 @@ export class BaileysDriver extends EventEmitter {
       if (this.manualStop) return;
       this.log.warn({ code, reason }, 'WhatsApp connection closed');
 
+      if (code === DisconnectReason.loggedOut && !this.hasSession()) {
+        // Rejected before the link ever finished: not an unlink from the phone.
+        this.#wipeAuth();
+        this.#setState({
+          status: 'idle', qr: null, pairingCode: null, me: null,
+          error: 'Linking did not finish, so WhatsApp refused it. Click Connect to start again with a fresh code. On the phone, enter only the newest code.',
+        });
+        return;
+      }
       if (code === DisconnectReason.loggedOut) {
         this.#wipeAuth();
         this.groups.clear();

@@ -43,7 +43,7 @@ npm start
 Open **http://localhost:3000**. The first time, it asks you to **create your admin account** (username and password). Then go to **Connect** and link your number:
 
 - **QR code:** on your phone, open WhatsApp → *Settings* (iPhone) or *⋮ menu* (Android) → *Linked devices* → *Link a device*, and scan the code on screen.
-- **Phone number:** type your number with country code (digits only, e.g. `60123456789`). The app shows an 8-character code. On the phone: *Linked devices* → *Link a device* → *Link with phone number instead*, then type the code.
+- **Phone number:** type your number with country code (e.g. Hong Kong `85291234567`, Malaysia `60123456789`; spaces and + are ignored). The app shows an 8-character code. On the phone: *Linked devices* → *Link a device* → *Link with phone number instead*, then type the code.
 
 Then go to **Communities**, tick where you want to post, and click **Create schedule**.
 

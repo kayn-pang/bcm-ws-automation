@@ -239,7 +239,7 @@ async function withBusy(btn, fn) {
 const NAV = [
   { id: 'connect', label: 'Connect', icon: 'phone' },
   { id: 'communities', label: 'Communities', icon: 'users' },
-  { id: 'schedules', label: 'Schedules', icon: 'calendar' },
+  { id: 'schedules', label: 'Messages', icon: 'send' },
   { id: 'inbox', label: 'Inbox', icon: 'inbox' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ];
@@ -409,8 +409,8 @@ views.connect = {
         ${isCode ? `
           <form class="stack" id="code-form">
             <label class="field"><span>WhatsApp phone number</span>
-              <input type="tel" id="pair-phone" inputmode="numeric" autocomplete="tel" placeholder="e.g. 60123456789" value="${esc(this.phone || '')}">
-              <span class="hint">Country code and number, digits only (no +, spaces or leading 0). You'll get an 8-character code to type into WhatsApp on that phone.</span></label>
+              <input type="tel" id="pair-phone" inputmode="numeric" autocomplete="tel" placeholder="e.g. 85291234567 or 60123456789" value="${esc(this.phone || '')}">
+              <span class="hint">Country code + number. Hong Kong: <b>852</b> + 8 digits. Malaysia: <b>60</b> + number without the first 0. You'll get an 8-character code to type into WhatsApp on that phone.</span></label>
             <div><button class="btn btn-primary" type="submit" data-act="connect-code" data-busy="Getting code">${icon('arrow')}Get pairing code</button></div>
           </form>` : `
           <p class="muted">We'll show a QR code. Scan it from <b>Linked devices</b> on your phone, like logging in to WhatsApp Web.</p>
@@ -577,7 +577,7 @@ views.communities = {
     const n = S.communities.selected.size;
     $('#select-bar', el).innerHTML = n ? `<div class="select-bar"><strong>${plural(n, 'chat')} selected</strong>
       <div class="row-gap"><button class="btn btn-ghost btn-sm" data-act="clear">Clear</button>
-      <button class="btn btn-primary" data-act="create">${icon('plus')}Create schedule</button></div></div>` : '';
+      <button class="btn btn-primary" data-act="create">${icon('plus')}Write message</button></div></div>` : '';
   },
   async onClick(e, el) {
     const f = e.target.closest('[data-filter]');
@@ -608,10 +608,11 @@ views.communities = {
 
 // ===== Schedules =====
 function campaignState(c) {
-  if (c.schedule.type === 'manual') return { label: 'Manual', cls: 'badge-blue' };
-  if (!c.active) return { label: 'Paused', cls: '' };
-  if (!c.nextRunAt && c.lastRunAt) return { label: 'Completed', cls: '' };
-  return { label: 'Active', cls: 'badge-green' };
+  if (c.schedule.type === 'manual') return c.lastRunAt ? { label: 'Sent once', cls: '' } : { label: 'Draft', cls: 'badge-blue' };
+  if (!c.active) return { label: isRepeat(c.schedule.type) ? 'Repeat off' : 'Paused', cls: '' };
+  if (!c.nextRunAt && c.lastRunAt) return { label: 'Sent', cls: '' };
+  if (c.schedule.type === 'once') return { label: 'Scheduled', cls: 'badge-blue' };
+  return { label: 'Repeating', cls: 'badge-green' };
 }
 
 function runSummary(c) {
@@ -630,8 +631,8 @@ views.schedules = {
   mount(el) {
     el.innerHTML = `
       <div class="page-head">
-        <div><h1>Schedules</h1><p>Saved messages that go out to your communities automatically. Set one up once and it keeps sending.</p></div>
-        <div class="actions"><button class="btn btn-primary" data-act="new">${icon('plus')}New schedule</button></div>
+        <div><h1>Messages</h1><p>Send a message to your communities once, now or at a time you pick. Switch on <b>Repeat</b> to keep sending it every week or month.</p></div>
+        <div class="actions"><button class="btn btn-primary" data-act="new">${icon('plus')}New message</button></div>
       </div>
       <div id="campaign-list"></div>`;
     el.addEventListener('click', (e) => this.onClick(e));
@@ -645,9 +646,9 @@ views.schedules = {
     const list = $('#campaign-list', el);
     if (!S.campaigns.length) {
       list.innerHTML = `<div class="card empty"><div class="icon-wrap">${icon('calendar', 'i-lg')}</div>
-        <h3>No schedules yet</h3>
+        <h3>No messages yet</h3>
         <p>Write a message, pick the communities, choose when it goes out. From then on it sends by itself.</p>
-        <button class="btn btn-primary" data-act="new">${icon('plus')}Create your first schedule</button></div>`;
+        <button class="btn btn-primary" data-act="new">${icon('plus')}Write your first message</button></div>`;
       return;
     }
     list.innerHTML = `<div class="campaign-grid">${S.campaigns.map((c) => this.card(c)).join('')}</div>`;
@@ -660,12 +661,12 @@ views.schedules = {
     });
     const shown = names.slice(0, 3).map(esc).join(', ') + (names.length > 3 ? ` +${names.length - 3} more` : '');
     let next;
-    if (c.schedule.type === 'manual') next = '<span class="faint">When you click Send now</span>';
-    else if (!c.active) next = '<span class="faint">Paused</span>';
+    if (c.schedule.type === 'manual') next = '<span class="faint">Only when you click Send again</span>';
+    else if (!c.active) next = `<span class="faint">${isRepeat(c.schedule.type) ? 'Repeat is off. Switch it on to send.' : 'Paused'}</span>`;
     else if (c.nextRunAt) next = `${esc(fmtDate(c.nextRunAt))} <span class="faint">· ${esc(rel(c.nextRunAt))}</span>`;
     else next = '<span class="faint">No more sends</span>';
-    const toggle = c.schedule.type === 'manual' ? '' : `<label class="switch" title="${c.active ? 'Pause' : 'Resume'} this schedule">
-      <input type="checkbox" data-toggle="${esc(c.id)}" ${c.active ? 'checked' : ''}><span class="track"></span><span class="sr-only">Active</span></label>`;
+    const toggle = !isRepeat(c.schedule.type) ? '' : `<label class="switch switch-sm" title="Turn repeat ${c.active ? 'off' : 'on'}">
+      <input type="checkbox" data-toggle="${esc(c.id)}" ${c.active ? 'checked' : ''}><span class="track"></span><span class="small muted">Repeat</span></label>`;
     return `<article class="card campaign ${c.active || c.schedule.type === 'manual' ? '' : 'paused'}">
       <div class="c-head"><h3>${esc(c.name)}</h3><span class="badge ${st.cls}">${st.label}</span>${toggle}</div>
       <div class="c-msg">${bubbleHtml({ text: c.message.text, media: c.media, time: '', ticks: false })}</div>
@@ -676,7 +677,7 @@ views.schedules = {
         <dt>${icon('history', 'i-sm')}Last</dt><dd>${runSummary(c)}</dd>
       </dl>
       <div class="c-actions">
-        <button class="btn btn-sm btn-primary" data-act="run" data-id="${esc(c.id)}" data-busy="Queuing">${icon('send', 'i-sm')}Send now</button>
+        <button class="btn btn-sm btn-primary" data-act="run" data-id="${esc(c.id)}" data-busy="Queuing">${icon('send', 'i-sm')}${c.lastRunAt ? 'Send again' : 'Send now'}</button>
         <button class="btn btn-sm" data-act="edit" data-id="${esc(c.id)}">${icon('edit', 'i-sm')}Edit</button>
         <span class="spacer"></span>
         <button class="btn btn-sm btn-ghost btn-icon" data-act="dup" data-id="${esc(c.id)}" title="Duplicate" aria-label="Duplicate">${icon('copy', 'i-sm')}</button>
@@ -688,7 +689,7 @@ views.schedules = {
     try {
       const c = await api('POST', `/campaigns/${id}/toggle`, { active });
       upsertCampaign(c);
-      toast(active ? `Resumed. Next send ${c.nextRunAt ? fmtDate(c.nextRunAt) : 'not scheduled'}.` : 'Paused. Nothing will be sent until you resume it.');
+      toast(active ? `Repeat is on. Next send ${c.nextRunAt ? fmtDate(c.nextRunAt) : 'not scheduled'}.` : 'Repeat is off. Nothing more will be sent until you switch it on.');
     } catch (err) {
       input.checked = !active;
       toast(err.message, 'error');
@@ -746,34 +747,47 @@ function upsertCampaign(c) {
 
 // ===== Schedule editor =====
 const WEEKDAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
-const TYPES = [['once', 'One time'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['manual', 'Manual'], ['cron', 'Custom']];
+const REPEAT_TYPES = [['weekly', 'Every week'], ['monthly', 'Every month'], ['daily', 'Every day'], ['cron', 'Custom']];
+const isRepeat = (type) => ['weekly', 'monthly', 'daily', 'cron'].includes(type);
 
 function openEditor(campaign, { preselect = [] } = {}) {
   const defaults = { date: todayInTz(), times: [nextHourInTz()], days: [1], monthDays: [1], cron: '0 9 * * 1-5' };
+  const saved = campaign ? structuredClone(campaign.schedule) : { type: 'manual' };
   const d = {
     name: campaign?.name || '',
     text: campaign?.message.text || '',
     media: campaign?.media || null,
     targets: campaign ? campaign.targets.map((t) => t.id) : [...preselect],
     targetNames: new Map((campaign?.targets || []).map((t) => [t.id, t.name])),
-    schedule: { type: 'weekly', ...defaults, ...(campaign ? structuredClone(campaign.schedule) : {}) },
-    active: campaign ? campaign.active : true,
+    // One-time first: "now" or "later". Repeating only happens when the switch is on.
+    mode: saved.type === 'once' ? 'later' : 'now',
+    repeat: isRepeat(saved.type),
+    repeatType: isRepeat(saved.type) ? saved.type : 'weekly',
+    alsoNow: false,
+    schedule: { ...defaults, ...saved },
   };
   if (!d.schedule.times?.length) d.schedule.times = defaults.times;
-  const snapshot = () => JSON.stringify([d.name, d.text, d.media?.id, [...d.targets].sort(), d.schedule, d.active]);
+  // Daily and custom stay available only for schedules that already use them.
+  const repeatTypes = REPEAT_TYPES.filter(([v]) => v === 'weekly' || v === 'monthly' || v === saved.type);
+  const effective = () => {
+    if (d.repeat) return { ...d.schedule, type: d.repeatType };
+    if (d.mode === 'later') return { ...d.schedule, type: 'once', times: d.schedule.times.slice(0, 1) };
+    return { type: 'manual' };
+  };
+  const snapshot = () => JSON.stringify([d.name, d.text, d.media?.id, [...d.targets].sort(), effective(), d.alsoNow]);
   const initial = snapshot();
   let pickQ = '';
   let uploading = false;
 
   const m = openModal(`
-    <div class="modal-head"><h2>${campaign ? 'Edit schedule' : 'New schedule'}</h2>
+    <div class="modal-head"><h2>${campaign ? 'Edit message' : 'New message'}</h2>
       <button class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
     <div class="modal-body">
       <div class="editor">
         <section>
-          <label class="field"><span>Name</span>
+          <label class="field"><span>Name <small class="faint">(optional)</small></span>
             <input type="text" id="ed-name" maxlength="120" placeholder="e.g. Monday motivation, Weekly class reminder" value="${esc(d.name)}">
-            <span class="hint">Only you see this.</span></label>
+            <span class="hint">Only you see this. Left empty, the first line of the message is used.</span></label>
 
           <div class="field"><span>Message</span>
             <div class="composer">
@@ -813,26 +827,39 @@ function openEditor(campaign, { preselect = [] } = {}) {
         <section>
           <div class="field"><span>When to send</span>
             <div class="when-box">
-              <div class="seg" role="group" aria-label="Repeat" id="ed-type">
-                ${TYPES.map(([v, l]) => `<button type="button" data-type="${v}" aria-pressed="${d.schedule.type === v}">${l}</button>`).join('')}
+              <div id="ed-once-wrap">
+                <div class="seg seg-full" role="group" aria-label="One-time send" id="ed-mode">
+                  <button type="button" data-mode="now">${icon('send', 'i-sm')}Send now</button>
+                  <button type="button" data-mode="later">${icon('clock', 'i-sm')}Pick date &amp; time</button>
+                </div>
+                <div id="ed-once"></div>
               </div>
-              <div id="ed-when"></div>
+              <div class="repeat-box" id="ed-repeat-box">
+                <label class="switch"><input type="checkbox" id="ed-repeat" ${d.repeat ? 'checked' : ''}><span class="track"></span>
+                  <span>Repeat this message<small class="hint" id="ed-repeat-hint"></small></span></label>
+                <div id="ed-repeat-body"></div>
+              </div>
               <p class="hint">${icon('globe', 'i-sm')} Times are in <b>${esc(tz())}</b>. Change it in Settings.</p>
               <div id="ed-runs"></div>
             </div>
           </div>
           <div class="field"><span>Preview</span>
-            <div class="phone-preview"><div class="ph-head">How it looks in WhatsApp</div><div id="ed-preview"></div></div>
+            <div class="wa-window">
+              <div class="wa-top">
+                <span class="wa-avatar">${icon('users', 'i-sm')}</span>
+                <div class="wa-title"><b id="ed-pv-name">Your community</b><small id="ed-pv-sub">How members will see it</small></div>
+              </div>
+              <div class="wa-chat"><div class="wa-day" id="ed-pv-day">Today</div><div id="ed-preview"></div></div>
+              <div class="wa-input"><span class="wa-field">Message</span><span class="wa-mic">${icon('send', 'i-sm')}</span></div>
+            </div>
           </div>
-          <label class="switch" id="ed-active-wrap"><input type="checkbox" id="ed-active" ${d.active ? 'checked' : ''}><span class="track"></span>Schedule is on</label>
         </section>
       </div>
     </div>
     <div class="modal-foot">
       <span class="left form-error" id="ed-error"></span>
       <button class="btn" data-close>Cancel</button>
-      <button class="btn" data-act="save-send" data-busy="Saving">${icon('send', 'i-sm')}Save &amp; send now</button>
-      <button class="btn btn-primary" data-act="save" data-busy="Saving">${icon('check', 'i-sm')}Save schedule</button>
+      <button class="btn btn-primary" data-act="save" data-busy="Saving" id="ed-save"></button>
     </div>`, { size: 'modal-lg', backdropClose: false, onClose: () => { S.editorOnChats = null; } });
 
   const el = m.el;
@@ -845,8 +872,18 @@ function openEditor(campaign, { preselect = [] } = {}) {
 
   // ----- message
   const renderPreview = () => {
-    const time = d.schedule.type === 'manual' || d.schedule.type === 'cron' ? fmtTime(new Date().toISOString()) : d.schedule.times[0];
+    const sc = effective();
+    const time = sc.type === 'manual' || sc.type === 'cron' ? fmtTime(new Date().toISOString()) : sc.times[0];
     $('#ed-preview', el).innerHTML = bubbleHtml({ text: d.text, media: d.media, time });
+    let day = 'Today';
+    if (sc.type === 'once' && sc.date && sc.date !== todayInTz()) {
+      day = new Date(`${sc.date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+    }
+    $('#ed-pv-day', el).textContent = day;
+    const chat = S.chats.find((c) => c.id === d.targets[0]);
+    const first = chat ? chatFullName(chat) : d.targetNames.get(d.targets[0]);
+    $('#ed-pv-name', el).textContent = first || 'Your community';
+    $('#ed-pv-sub', el).textContent = d.targets.length > 1 ? `+ ${plural(d.targets.length - 1, 'more chat')}` : chat?.size ? `${chat.size} members` : 'How members will see it';
     const n = d.text.length;
     $('#ed-count', el).textContent = `${n.toLocaleString()} character${n === 1 ? '' : 's'}${d.media && n > 1024 ? ' · long captions may be cut off' : ''}`;
   };
@@ -944,6 +981,7 @@ function openEditor(campaign, { preselect = [] } = {}) {
   const renderPickFoot = () => {
     const n = d.targets.length;
     $('#ed-pick-foot', el).innerHTML = n ? `<b>${plural(n, 'chat')}</b> selected` : 'Nothing selected yet';
+    renderPreview();
   };
   S.editorOnChats = renderPicker;
 
@@ -965,40 +1003,57 @@ function openEditor(campaign, { preselect = [] } = {}) {
     renderPicker();
   });
 
-  // ----- schedule
+  // ----- schedule: one-time first, repeat only when switched on
   const timesHtml = (multi) => `<div class="field"><span class="label">${multi ? 'Send times' : 'Time'}</span><div class="time-list">
-    ${d.schedule.times.map((t, i) => `<span class="time-item"><input type="time" data-time="${i}" value="${esc(t)}" required>
+    ${(multi ? d.schedule.times : d.schedule.times.slice(0, 1)).map((t, i) => `<span class="time-item"><input type="time" data-time="${i}" value="${esc(t)}" required>
       ${multi && d.schedule.times.length > 1 ? `<button type="button" class="btn btn-ghost btn-icon" data-del-time="${i}" aria-label="Remove time">${icon('x', 'i-sm')}</button>` : ''}</span>`).join('')}
     ${multi ? `<button type="button" class="btn btn-sm btn-ghost" data-act="add-time">${icon('plus', 'i-sm')}Add time</button>` : ''}</div></div>`;
 
+  const renderSaveButton = () => {
+    let label;
+    if (d.repeat) label = `${icon('calendar', 'i-sm')}${d.alsoNow ? 'Send now & turn on repeat' : 'Turn on repeat'}`;
+    else if (d.mode === 'later') label = `${icon('clock', 'i-sm')}Schedule message`;
+    else label = `${icon('send', 'i-sm')}Send now`;
+    $('#ed-save', el).innerHTML = label;
+  };
+
   const renderWhen = () => {
     const sc = d.schedule;
-    $$('#ed-type button', el).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.type === sc.type)));
-    $('#ed-active-wrap', el).hidden = sc.type === 'manual';
+    $('#ed-once-wrap', el).hidden = d.repeat;
+    $$('#ed-mode button', el).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === d.mode)));
+    $('#ed-once', el).innerHTML = d.mode === 'later'
+      ? `<div class="row-gap" style="align-items:flex-start;margin-top:14px">
+          <label class="field"><span>Date</span><input type="date" id="ed-date" value="${esc(sc.date)}" min="${todayInTz()}"></label>
+          ${timesHtml(false)}</div>`
+      : '<p class="muted small" style="margin-top:10px">Goes out right after you click <b>Send now</b>, one chat at a time.</p>';
+
+    $('#ed-repeat-hint', el).textContent = d.repeat
+      ? (campaign && isRepeat(campaign.schedule.type) && !campaign.active ? 'Paused now. Saving turns it back on.' : 'On: keeps sending on the days below.')
+      : 'Off: this message is sent one time only.';
+    $('#ed-repeat-box', el).classList.toggle('on', d.repeat);
     let html = '';
-    if (sc.type === 'once') {
-      sc.times = sc.times.slice(0, 1);
-      html = `<div class="row-gap" style="align-items:flex-end">
-        <label class="field"><span>Date</span><input type="date" id="ed-date" value="${esc(sc.date)}" min="${todayInTz()}"></label>
-        ${timesHtml(false)}</div>`;
-    } else if (sc.type === 'daily') {
-      html = timesHtml(true);
-    } else if (sc.type === 'weekly') {
-      html = `<div class="field"><span class="label">On these days</span><div class="chips">
-        ${WEEKDAYS.map(([v, l]) => `<button type="button" class="chip day-chip" data-day="${v}" aria-pressed="${sc.days.includes(v)}">${l}</button>`).join('')}</div></div>${timesHtml(true)}`;
-    } else if (sc.type === 'monthly') {
-      const days = Array.from({ length: 31 }, (_, i) => i + 1);
-      html = `<div class="field"><span class="label">On these days of the month</span><div class="mday-grid">
-        ${days.map((n) => `<button type="button" class="chip" data-mday="${n}" aria-pressed="${sc.monthDays.includes(n)}">${n}</button>`).join('')}
-        <button type="button" class="chip wide" data-mday="L" aria-pressed="${sc.monthDays.includes('L')}">Last day</button></div>
-        <span class="hint">Months without a 29th, 30th or 31st skip that day. Use "Last day" for month-end.</span></div>${timesHtml(true)}`;
-    } else if (sc.type === 'manual') {
-      html = '<p class="muted">Saved as a ready-to-go message. It only goes out when you click <b>Send now</b>.</p>';
-    } else if (sc.type === 'cron') {
-      html = `<label class="field"><span>Cron expression</span><input type="text" id="ed-cron" value="${esc(sc.cron)}" spellcheck="false" style="font-family:var(--mono)">
-        <span class="hint">minute hour day-of-month month day-of-week. Example: <code>0 9 * * 1-5</code> is 09:00 on weekdays, <code>30 20 * * 0</code> is Sundays 20:30.</span></label>`;
+    if (d.repeat) {
+      html = `<div class="seg" role="group" aria-label="Repeat" id="ed-type">
+        ${repeatTypes.map(([v, l]) => `<button type="button" data-type="${v}" aria-pressed="${d.repeatType === v}">${l}</button>`).join('')}</div>`;
+      if (d.repeatType === 'daily') {
+        html += timesHtml(true);
+      } else if (d.repeatType === 'weekly') {
+        html += `<div class="field"><span class="label">On these days</span><div class="chips">
+          ${WEEKDAYS.map(([v, l]) => `<button type="button" class="chip day-chip" data-day="${v}" aria-pressed="${sc.days.includes(v)}">${l}</button>`).join('')}</div></div>${timesHtml(true)}`;
+      } else if (d.repeatType === 'monthly') {
+        const days = Array.from({ length: 31 }, (_, i) => i + 1);
+        html += `<div class="field"><span class="label">On these days of the month</span><div class="mday-grid">
+          ${days.map((n) => `<button type="button" class="chip" data-mday="${n}" aria-pressed="${sc.monthDays.includes(n)}">${n}</button>`).join('')}
+          <button type="button" class="chip wide" data-mday="L" aria-pressed="${sc.monthDays.includes('L')}">Last day</button></div>
+          <span class="hint">Months without a 29th, 30th or 31st skip that day. Use "Last day" for month-end.</span></div>${timesHtml(true)}`;
+      } else if (d.repeatType === 'cron') {
+        html += `<label class="field"><span>Cron expression</span><input type="text" id="ed-cron" value="${esc(sc.cron)}" spellcheck="false" style="font-family:var(--mono)">
+          <span class="hint">minute hour day-of-month month day-of-week. Example: <code>0 9 * * 1-5</code> is 09:00 on weekdays.</span></label>`;
+      }
+      html += `<label class="check"><input type="checkbox" id="ed-also-now" ${d.alsoNow ? 'checked' : ''}> Also send it once right now</label>`;
     }
-    $('#ed-when', el).innerHTML = html;
+    $('#ed-repeat-body', el).innerHTML = html;
+    renderSaveButton();
     renderPreview();
     loadRuns();
   };
@@ -1006,28 +1061,36 @@ function openEditor(campaign, { preselect = [] } = {}) {
   const loadRuns = debounce(async () => {
     const box = $('#ed-runs', el);
     if (!box) return;
-    if (d.schedule.type === 'manual') { box.innerHTML = ''; return; }
+    const sc = effective();
+    if (sc.type === 'manual') { box.innerHTML = ''; return; }
     try {
-      const r = await api('POST', '/schedule/preview', { schedule: d.schedule });
+      const r = await api('POST', '/schedule/preview', { schedule: sc });
       if (r.error) { box.innerHTML = `<div class="alert alert-amber">${icon('alert')}<span>${esc(r.error)}</span></div>`; return; }
       if (!r.runs.length) { box.innerHTML = `<div class="alert alert-amber">${icon('alert')}<span>This time has already passed. Pick a later date or time.</span></div>`; return; }
-      box.innerHTML = `<div class="field"><span class="label">Next ${r.runs.length === 1 ? 'send' : `${r.runs.length} sends`}</span><ul class="next-runs">
+      box.innerHTML = `<div class="field"><span class="label">${r.runs.length === 1 ? 'Sends on' : `Next ${r.runs.length} sends`}</span><ul class="next-runs">
         ${r.runs.map((iso) => `<li><span>${esc(fmtDate(iso))}</span><span>${esc(rel(iso))}</span></li>`).join('')}</ul></div>`;
     } catch { /* ignore preview errors */ }
   }, 200);
 
-  $('#ed-type', el).addEventListener('click', (e) => {
-    const b = e.target.closest('[data-type]');
+  $('#ed-mode', el).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mode]');
     if (!b) return;
-    d.schedule.type = b.dataset.type;
+    d.mode = b.dataset.mode;
     renderWhen();
   });
-  $('#ed-when', el).addEventListener('click', (e) => {
+  $('#ed-repeat', el).addEventListener('change', (e) => {
+    d.repeat = e.target.checked;
+    renderWhen();
+  });
+  $('#ed-repeat-body', el).addEventListener('click', (e) => {
+    const type = e.target.closest('[data-type]');
     const day = e.target.closest('[data-day]');
     const mday = e.target.closest('[data-mday]');
     const del = e.target.closest('[data-del-time]');
     const sc = d.schedule;
-    if (day) {
+    if (type) {
+      d.repeatType = type.dataset.type;
+    } else if (day) {
       const v = Number(day.dataset.day);
       sc.days = sc.days.includes(v) ? sc.days.filter((x) => x !== v) : [...sc.days, v];
     } else if (mday) {
@@ -1042,18 +1105,21 @@ function openEditor(campaign, { preselect = [] } = {}) {
     } else return;
     renderWhen();
   });
-  $('#ed-when', el).addEventListener('input', (e) => {
+  const onWhenInput = (e) => {
     const sc = d.schedule;
     if (e.target.dataset.time !== undefined) sc.times[Number(e.target.dataset.time)] = e.target.value;
     else if (e.target.id === 'ed-date') sc.date = e.target.value;
     else if (e.target.id === 'ed-cron') sc.cron = e.target.value;
+    else if (e.target.id === 'ed-also-now') { d.alsoNow = e.target.checked; renderSaveButton(); return; }
     else return;
     renderPreview();
     loadRuns();
-  });
+  };
+  $('#ed-once', el).addEventListener('input', onWhenInput);
+  $('#ed-repeat-body', el).addEventListener('input', onWhenInput);
+  $('#ed-repeat-body', el).addEventListener('change', onWhenInput);
 
   $('#ed-name', el).addEventListener('input', (e) => { d.name = e.target.value; });
-  $('#ed-active', el).addEventListener('change', (e) => { d.active = e.target.checked; });
 
   // ----- actions
   el.addEventListener('click', async (e) => {
@@ -1066,24 +1132,27 @@ function openEditor(campaign, { preselect = [] } = {}) {
       d.targets = [...new Set([...d.targets, ...S.chats.filter((c) => c.canSend).map((c) => c.id)])];
       renderPicker();
     } else if (act === 'pick-none') { d.targets = []; renderPicker(); }
-    else if (act === 'save' || act === 'save-send') save(btn, act === 'save-send');
+    else if (act === 'save') save(btn);
   });
 
-  async function save(btn, sendNow) {
+  async function save(btn) {
     $('#ed-error', el).textContent = '';
     const known = new Map(S.chats.map((c) => [c.id, c]));
+    const schedule = effective();
+    const sendNow = schedule.type === 'manual' || (d.repeat && d.alsoNow);
+    const autoName = (d.text.split('\n').find((l) => l.trim()) || d.media?.fileName || 'Message').replace(/[*_~`]/g, '').trim().slice(0, 60);
     const payload = {
-      name: d.name.trim(),
+      name: d.name.trim() || autoName,
       message: { text: d.text, mediaId: d.media?.id || null },
       targets: d.targets.map((id) => ({ id, name: known.has(id) ? chatFullName(known.get(id)) : d.targetNames.get(id) || id })),
-      schedule: d.schedule,
-      active: d.active,
+      schedule,
+      active: true,
       sendNow,
     };
-    if (sendNow && !(await confirmDialog({
-      title: 'Save and send now?',
-      body: `The message goes out right away to ${plural(payload.targets.length, 'chat')}${d.schedule.type === 'manual' ? '' : ', and then keeps following the schedule'}.`,
-      confirm: 'Save & send',
+    if (sendNow && payload.targets.length && !(await confirmDialog({
+      title: 'Send this message now?',
+      body: `It goes out right away to ${plural(payload.targets.length, 'chat')}, one at a time${d.repeat ? ', and then repeats on the days you picked' : ''}.`,
+      confirm: 'Send now',
     }))) return;
     await withBusy(btn, async () => {
       try {
@@ -1092,7 +1161,9 @@ function openEditor(campaign, { preselect = [] } = {}) {
         m.close();
         S.communities.selected.clear();
         const next = saved.nextRunAt ? ` Next send: ${fmtDate(saved.nextRunAt)}.` : '';
-        toast(sendNow ? `Saved and sending now.${next}` : `Schedule saved.${next}`);
+        if (sendNow) toast(`Sending now. Follow it in the Inbox.${d.repeat ? next : ''}`);
+        else if (d.repeat) toast(`Repeat is on.${next}`);
+        else toast(`Scheduled.${next}`);
         if (current?.name !== 'schedules') location.hash = '#/schedules';
       } catch (err) {
         $('#ed-error', el).textContent = err.message;

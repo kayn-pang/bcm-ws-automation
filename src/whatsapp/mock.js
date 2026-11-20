@@ -71,7 +71,7 @@ export class MockDriver extends EventEmitter {
     clearTimeout(this.pending);
     if (method === 'code') {
       const digits = String(phone || '').replace(/\D/g, '');
-      if (digits.length < 8) throw new Error('Enter the full phone number with country code, digits only (e.g. 60123456789).');
+      if (digits.length < 10 || digits.startsWith('0')) throw new Error('Include the country code: Hong Kong 852 + 8 digits (e.g. 85291234567), Malaysia 60 + number without the first 0 (e.g. 60123456789).');
       const code = crypto.randomBytes(4).toString('hex').toUpperCase();
       this.#setState({ status: 'pairing', method: 'code', qr: null, pairingCode: `${code.slice(0, 4)}-${code.slice(4)}`, error: null });
     } else {

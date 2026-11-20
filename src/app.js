@@ -260,6 +260,7 @@ export async function createApp({ config, paths, logger }) {
   // ---------- WhatsApp connection ----------
   api.post('/wa/connect', async (req, res) => {
     const method = req.body?.method === 'code' ? 'code' : 'qr';
+    logger.info({ by: req.user.username, method }, 'WhatsApp link started from the dashboard');
     try {
       await wa.connect({ method, phone: req.body?.phone });
     } catch (err) {
@@ -272,6 +273,7 @@ export async function createApp({ config, paths, logger }) {
     res.json(wa.getState());
   });
   api.post('/wa/logout', async (req, res) => {
+    logger.warn({ by: req.user.username }, 'WhatsApp unlinked from the dashboard; saved login deleted');
     await wa.logout();
     res.json(wa.getState());
   });
