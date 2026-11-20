@@ -607,8 +607,19 @@ views.communities = {
 };
 
 // ===== Schedules =====
+// Sort key for messages in a flow: their send date/time, manual ones last.
+function sendKey(c) {
+  const s = c.schedule;
+  if (s.type === 'once') return `${s.date} ${s.times?.[0] || ''}`;
+  if (s.type === 'manual') return `9999 ${c.createdAt}`;
+  return `5000 ${c.nextRunAt || ''}`;
+}
+
 function campaignState(c) {
+  if (c.pendingMedia) return { label: 'Waiting for media', cls: 'badge-amber' };
+  if (!c.targets.length) return { label: 'Needs groups', cls: 'badge-amber' };
   if (c.schedule.type === 'manual') return c.lastRunAt ? { label: 'Sent once', cls: '' } : { label: 'Draft', cls: 'badge-blue' };
+  if (c.flow && !c.active && !c.lastRunAt) return { label: 'Off', cls: '' };
   if (!c.active) return { label: isRepeat(c.schedule.type) ? 'Repeat off' : 'Paused', cls: '' };
   if (!c.nextRunAt && c.lastRunAt) return { label: 'Sent', cls: '' };
   if (c.schedule.type === 'once') return { label: 'Scheduled', cls: 'badge-blue' };
@@ -651,7 +662,39 @@ views.schedules = {
         <button class="btn btn-primary" data-act="new">${icon('plus')}Write your first message</button></div>`;
       return;
     }
-    list.innerHTML = `<div class="campaign-grid">${S.campaigns.map((c) => this.card(c)).join('')}</div>`;
+    const flows = new Map();
+    const loose = [];
+    for (const c of S.campaigns) {
+      if (c.flow) (flows.get(c.flow) || flows.set(c.flow, []).get(c.flow)).push(c);
+      else loose.push(c);
+    }
+    let html = '';
+    for (const [flow, items] of flows) {
+      items.sort((a, b) => sendKey(a).localeCompare(sendKey(b)));
+      const groupSets = new Set(items.map((c) => c.targets.map((t) => t.id).sort().join(',')));
+      const first = items.find((c) => c.targets.length);
+      const groupsText = !first ? '<b class="warn-text">No groups chosen yet</b>'
+        : groupSets.size > 1 ? 'Different groups per message'
+          : `${plural(first.targets.length, 'chat')}: ${esc(first.targets.map((t) => t.name).slice(0, 3).join(', '))}${first.targets.length > 3 ? ` +${first.targets.length - 3}` : ''}`;
+      const on = items.filter((c) => c.active && c.nextRunAt).length;
+      const scheduled = items.filter((c) => c.schedule.type !== 'manual').length;
+      html += `<section class="flow">
+        <div class="flow-head">
+          <div><h2>${icon('calendar')}${esc(flow)}</h2>
+            <p class="muted small">${plural(items.length, 'message')} · ${on}/${scheduled} scheduled messages switched on · ${groupsText}</p></div>
+          <div class="actions">
+            <button class="btn btn-sm" data-act="flow-groups" data-flow="${esc(flow)}">${icon('users', 'i-sm')}Choose groups for all</button>
+            ${on ? `<button class="btn btn-sm" data-act="flow-off" data-flow="${esc(flow)}" data-busy="Turning off">Turn off all</button>` : ''}
+            <button class="btn btn-sm btn-primary" data-act="flow-on" data-flow="${esc(flow)}" data-busy="Turning on">${icon('check', 'i-sm')}Turn on all</button>
+          </div>
+        </div>
+        <div class="campaign-grid">${items.map((c) => this.card(c)).join('')}</div>
+      </section>`;
+    }
+    if (loose.length) {
+      html += `${flows.size ? '<h2 class="flow-other">Other messages</h2>' : ''}<div class="campaign-grid">${loose.map((c) => this.card(c)).join('')}</div>`;
+    }
+    list.innerHTML = html;
   },
   card(c) {
     const st = campaignState(c);
@@ -661,7 +704,8 @@ views.schedules = {
     });
     const shown = names.slice(0, 3).map(esc).join(', ') + (names.length > 3 ? ` +${names.length - 3} more` : '');
     let next;
-    if (c.schedule.type === 'manual') next = '<span class="faint">Only when you click Send again</span>';
+    if (c.schedule.type === 'manual') next = '<span class="faint">Only when you click Send now</span>';
+    else if (!c.active && c.flow && c.schedule.type === 'once') next = `<span class="faint">Off · turn on to send on ${esc(c.schedule.date)} ${esc(c.schedule.times?.[0] || '')}</span>`;
     else if (!c.active) next = `<span class="faint">${isRepeat(c.schedule.type) ? 'Repeat is off. Switch it on to send.' : 'Paused'}</span>`;
     else if (c.nextRunAt) next = `${esc(fmtDate(c.nextRunAt))} <span class="faint">· ${esc(rel(c.nextRunAt))}</span>`;
     else next = '<span class="faint">No more sends</span>';
@@ -669,11 +713,12 @@ views.schedules = {
       <input type="checkbox" data-toggle="${esc(c.id)}" ${c.active ? 'checked' : ''}><span class="track"></span><span class="small muted">Repeat</span></label>`;
     return `<article class="card campaign ${c.active || c.schedule.type === 'manual' ? '' : 'paused'}">
       <div class="c-head"><h3>${esc(c.name)}</h3><span class="badge ${st.cls}">${st.label}</span>${toggle}</div>
+      ${c.pendingMedia ? `<div class="alert alert-amber">${icon('alert')}<span>Needs <b>${esc(c.pendingMedia)}</b>. Attach it with Edit, or re-run the flow import.</span></div>` : ''}
       <div class="c-msg">${bubbleHtml({ text: c.message.text, media: c.media, time: '', ticks: false })}</div>
       <dl class="c-meta">
         <dt>${icon('calendar', 'i-sm')}When</dt><dd>${esc(c.summary)}</dd>
         <dt>${icon('clock', 'i-sm')}Next</dt><dd>${next}</dd>
-        <dt>${icon('users', 'i-sm')}To</dt><dd>${plural(c.targets.length, 'chat')}: ${shown}</dd>
+        <dt>${icon('users', 'i-sm')}To</dt><dd>${c.targets.length ? `${plural(c.targets.length, 'chat')}: ${shown}` : '<span class="warn-text">No groups yet</span>'}</dd>
         <dt>${icon('history', 'i-sm')}Last</dt><dd>${runSummary(c)}</dd>
       </dl>
       <div class="c-actions">
@@ -700,6 +745,44 @@ views.schedules = {
     if (!btn) return;
     const c = S.campaigns.find((x) => x.id === btn.dataset.id);
     const act = btn.dataset.act;
+    const flow = btn.dataset.flow;
+    if (act === 'flow-groups') {
+      const items = S.campaigns.filter((x) => x.flow === flow);
+      const current = items.find((x) => x.targets.length)?.targets.map((t) => t.id) || [];
+      openGroupPicker({
+        title: `Groups for all of ${flow}`,
+        note: `Every message in <b>${esc(flow)}</b> will go to the groups you tick here. You can still change one message on its own with Edit.`,
+        selected: current,
+        onSave: async (targets) => {
+          const r = await api('POST', '/flows/targets', { flow, targets });
+          r.campaigns.forEach(upsertCampaign);
+          toast(`Groups set for ${plural(r.campaigns.length, 'message')}. Click Turn on all when you're ready.`);
+        },
+      });
+      return;
+    }
+    if (act === 'flow-on' || act === 'flow-off') {
+      const on = act === 'flow-on';
+      const items = S.campaigns.filter((x) => x.flow === flow);
+      if (on) {
+        if (!items.some((x) => x.targets.length)) { toast('Choose groups for this flow first.', 'error'); return; }
+        const ok = await confirmDialog({
+          title: `Turn on all of ${flow}?`,
+          body: `Every scheduled message in this flow will go out automatically at its time. Messages marked <b>Send now</b> only (like "after the Zoom ends") still wait for you.${S.wa.status !== 'connected' ? '<br><br><b>WhatsApp is not connected.</b> Connect it before the first send time.' : ''}`,
+          confirm: 'Turn on all',
+        });
+        if (!ok) return;
+      }
+      await withBusy(btn, async () => {
+        const r = await api('POST', '/flows/toggle', { flow, active: on });
+        r.campaigns.forEach(upsertCampaign);
+        const sk = r.skipped || [];
+        toast(on
+          ? `Turned on.${sk.length ? ` Skipped ${sk.length}: ${sk.map((x) => `${x.name} (${x.reason})`).join(', ')}.` : ''}`
+          : 'All scheduled messages in this flow are off. Nothing will send until you turn them on.');
+      });
+      return;
+    }
     if (act === 'new') openEditor(null);
     else if (act === 'edit') openEditor(c);
     else if (act === 'run') {
@@ -738,6 +821,67 @@ views.schedules = {
   },
 };
 
+// A stand-alone community/group picker (used for "Choose groups for all").
+function openGroupPicker({ title, note = '', selected = [], onSave }) {
+  let picked = new Set(selected);
+  let q = '';
+  const m = openModal(`
+    <div class="modal-head"><h2>${esc(title)}</h2><button class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
+      ${note ? `<p class="muted">${note}</p>` : ''}
+      <div class="picker">
+        <div class="picker-head">
+          <label class="input-icon">${icon('search')}<input type="search" id="gp-q" placeholder="Search"></label>
+          <button type="button" class="btn btn-sm btn-ghost" data-gp="none">Clear</button>
+        </div>
+        <div class="picker-list" id="gp-list"></div>
+        <div class="picker-foot" id="gp-foot"></div>
+      </div>
+    </div>
+    <div class="modal-foot"><span class="left form-error" id="gp-error"></span>
+      <button class="btn" data-close>Cancel</button>
+      <button class="btn btn-primary" data-gp="save" data-busy="Saving">${icon('check', 'i-sm')}Use these groups</button></div>`);
+  const el = m.el;
+  const render = () => {
+    const s = q.trim().toLowerCase();
+    const { tree, groups } = chatTree(S.chats);
+    const rows = (list) => list.map((c) => `<label class="pick-row ${c.canSend ? '' : 'disabled'}" title="${esc(c.canSend ? '' : c.reason)}">
+      <input type="checkbox" data-id="${esc(c.id)}" ${picked.has(c.id) ? 'checked' : ''} ${c.canSend ? '' : 'disabled'}>
+      ${icon(c.type === 'announcement' ? 'megaphone' : 'chat', 'i-sm')}<span class="name">${esc(chatLabel(c))}</span>
+      <small>${c.canSend ? (c.size || '') : "can't post"}</small></label>`).join('');
+    let html = '';
+    for (const { community, children } of tree) {
+      const kids = children.filter((c) => !s || c.name.toLowerCase().includes(s) || community.name.toLowerCase().includes(s));
+      if (kids.length) html += `<div class="pick-group"><span>${esc(community.name)}</span></div>${rows(kids)}`;
+    }
+    const gs = groups.filter((c) => !s || c.name.toLowerCase().includes(s));
+    if (gs.length) html += `<div class="pick-group"><span>Other groups</span></div>${rows(gs)}`;
+    if (!S.chats.length) html = `<p class="muted" style="padding:16px">${S.wa.status === 'connected' ? 'No groups found for this number.' : 'Connect WhatsApp first to see your groups.'}</p>`;
+    $('#gp-list', el).innerHTML = html || '<p class="muted" style="padding:16px">Nothing matches your search.</p>';
+    $('#gp-foot', el).innerHTML = picked.size ? `<b>${plural(picked.size, 'chat')}</b> selected` : 'Nothing selected yet';
+  };
+  $('#gp-q', el).addEventListener('input', debounce((e) => { q = e.target.value; render(); }, 120));
+  $('#gp-list', el).addEventListener('change', (e) => {
+    const cb = e.target.closest('[data-id]');
+    if (!cb) return;
+    if (cb.checked) picked.add(cb.dataset.id); else picked.delete(cb.dataset.id);
+    $('#gp-foot', el).innerHTML = picked.size ? `<b>${plural(picked.size, 'chat')}</b> selected` : 'Nothing selected yet';
+  });
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-gp]');
+    if (!b) return;
+    if (b.dataset.gp === 'none') { picked = new Set(); render(); return; }
+    $('#gp-error', el).textContent = '';
+    const known = new Map(S.chats.map((c) => [c.id, c]));
+    const targets = [...picked].map((id) => ({ id, name: known.has(id) ? chatFullName(known.get(id)) : id }));
+    if (!targets.length) { $('#gp-error', el).textContent = 'Tick at least one group.'; return; }
+    await withBusy(b, async () => {
+      try { await onSave(targets); m.close(); } catch (err) { $('#gp-error', el).textContent = err.message; throw err; }
+    });
+  });
+  render();
+}
+
 function upsertCampaign(c) {
   const i = S.campaigns.findIndex((x) => x.id === c.id);
   if (i === -1) S.campaigns.unshift(c);
@@ -764,6 +908,7 @@ function openEditor(campaign, { preselect = [] } = {}) {
     repeat: isRepeat(saved.type),
     repeatType: isRepeat(saved.type) ? saved.type : 'weekly',
     alsoNow: false,
+    linkPreview: campaign ? campaign.message.linkPreview !== false : true,
     schedule: { ...defaults, ...saved },
   };
   if (!d.schedule.times?.length) d.schedule.times = defaults.times;
@@ -774,7 +919,8 @@ function openEditor(campaign, { preselect = [] } = {}) {
     if (d.mode === 'later') return { ...d.schedule, type: 'once', times: d.schedule.times.slice(0, 1) };
     return { type: 'manual' };
   };
-  const snapshot = () => JSON.stringify([d.name, d.text, d.media?.id, [...d.targets].sort(), effective(), d.alsoNow]);
+  const inFlow = !!campaign?.flow;
+  const snapshot = () => JSON.stringify([d.name, d.text, d.media?.id, [...d.targets].sort(), effective(), d.alsoNow, d.linkPreview]);
   const initial = snapshot();
   let pickQ = '';
   let uploading = false;
@@ -808,7 +954,9 @@ function openEditor(campaign, { preselect = [] } = {}) {
                 <input type="file" id="ed-file" hidden accept="image/jpeg,image/png,image/webp,video/mp4,video/3gpp,video/quicktime,application/pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.zip">
               </div>
             </div>
+            ${campaign?.pendingMedia ? `<div class="alert alert-amber" style="margin-top:10px" id="ed-pending">${icon('alert')}<span>This message is waiting for <b>${esc(campaign.pendingMedia)}</b>. Attach it here.</span></div>` : ''}
             <div id="ed-attachment"></div>
+            <label class="check" id="ed-lp-wrap" style="margin-top:10px" hidden><input type="checkbox" id="ed-lp" ${d.linkPreview ? 'checked' : ''}> Show link preview (title and image of the first link)</label>
           </div>
 
           <div class="field"><span>Send to</span>
@@ -880,6 +1028,7 @@ function openEditor(campaign, { preselect = [] } = {}) {
       day = new Date(`${sc.date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
     }
     $('#ed-pv-day', el).textContent = day;
+    $('#ed-lp-wrap', el).hidden = !!d.media || !/https?:\/\//.test(d.text);
     const chat = S.chats.find((c) => c.id === d.targets[0]);
     const first = chat ? chatFullName(chat) : d.targetNames.get(d.targets[0]);
     $('#ed-pv-name', el).textContent = first || 'Your community';
@@ -913,6 +1062,9 @@ function openEditor(campaign, { preselect = [] } = {}) {
   const renderAttachment = () => {
     const box = $('#ed-attachment', el);
     $('#ed-attach-btn', el).hidden = !!d.media;
+    const pending = $('#ed-pending', el);
+    if (pending) pending.hidden = !!d.media;
+    if ($('#ed-save', el)?.innerHTML) renderSaveButton();
     if (uploading) {
       box.innerHTML = '<div class="attachment" style="margin-top:10px"><span class="spinner"></span><div class="info">Uploading…</div></div>';
       return;
@@ -982,6 +1134,7 @@ function openEditor(campaign, { preselect = [] } = {}) {
     const n = d.targets.length;
     $('#ed-pick-foot', el).innerHTML = n ? `<b>${plural(n, 'chat')}</b> selected` : 'Nothing selected yet';
     renderPreview();
+    if ($('#ed-save', el).innerHTML) renderSaveButton();
   };
   S.editorOnChats = renderPicker;
 
@@ -1011,7 +1164,11 @@ function openEditor(campaign, { preselect = [] } = {}) {
 
   const renderSaveButton = () => {
     let label;
-    if (d.repeat) label = `${icon('calendar', 'i-sm')}${d.alsoNow ? 'Send now & turn on repeat' : 'Turn on repeat'}`;
+    const sc = effective();
+    if (!d.media && campaign?.pendingMedia) label = `${icon('check', 'i-sm')}Save (stays off until the file is attached)`;
+    else if (!d.targets.length) label = `${icon('check', 'i-sm')}Save as draft (no groups yet)`;
+    else if (inFlow && !campaign.active && sc.type !== 'manual' && !d.alsoNow) label = `${icon('check', 'i-sm')}Save (stays off until you turn on the flow)`;
+    else if (d.repeat) label = `${icon('calendar', 'i-sm')}${d.alsoNow ? 'Send now & turn on repeat' : 'Turn on repeat'}`;
     else if (d.mode === 'later') label = `${icon('clock', 'i-sm')}Schedule message`;
     else label = `${icon('send', 'i-sm')}Send now`;
     $('#ed-save', el).innerHTML = label;
@@ -1120,6 +1277,7 @@ function openEditor(campaign, { preselect = [] } = {}) {
   $('#ed-repeat-body', el).addEventListener('change', onWhenInput);
 
   $('#ed-name', el).addEventListener('input', (e) => { d.name = e.target.value; });
+  $('#ed-lp', el).addEventListener('change', (e) => { d.linkPreview = e.target.checked; });
 
   // ----- actions
   el.addEventListener('click', async (e) => {
@@ -1139,14 +1297,18 @@ function openEditor(campaign, { preselect = [] } = {}) {
     $('#ed-error', el).textContent = '';
     const known = new Map(S.chats.map((c) => [c.id, c]));
     const schedule = effective();
-    const sendNow = schedule.type === 'manual' || (d.repeat && d.alsoNow);
+    const keepOff = inFlow && schedule.type !== 'manual' && !campaign.active;
+    const waiting = !d.media && !!campaign?.pendingMedia;
+    const sendNow = !waiting && ((schedule.type === 'manual' && d.targets.length > 0) || (d.repeat && d.alsoNow));
     const autoName = (d.text.split('\n').find((l) => l.trim()) || d.media?.fileName || 'Message').replace(/[*_~`]/g, '').trim().slice(0, 60);
     const payload = {
       name: d.name.trim() || autoName,
-      message: { text: d.text, mediaId: d.media?.id || null },
+      message: { text: d.text, mediaId: d.media?.id || null, linkPreview: d.linkPreview },
       targets: d.targets.map((id) => ({ id, name: known.has(id) ? chatFullName(known.get(id)) : d.targetNames.get(id) || id })),
       schedule,
-      active: true,
+      flow: campaign?.flow || null,
+      pendingMedia: d.media ? null : campaign?.pendingMedia || null,
+      active: keepOff || !d.targets.length || (!d.media && campaign?.pendingMedia) ? false : true,
       sendNow,
     };
     if (sendNow && payload.targets.length && !(await confirmDialog({

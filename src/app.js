@@ -137,6 +137,12 @@ export async function createApp({ config, paths, logger }) {
   });
 
   api.get('/health', (req, res) => res.json({ ok: true }));
+  // For uptime monitors / the disconnect alert: 200 when WhatsApp is connected, 503 when not.
+  // Public on purpose, so it reveals only the connection status (no number, no names).
+  api.get('/health/whatsapp', (req, res) => {
+    const { status } = wa.getState();
+    res.status(status === 'connected' ? 200 : 503).json({ whatsapp: status === 'connected' ? 'connected' : 'not_connected' });
+  });
 
   api.get('/session', (req, res) => {
     const user = currentUser(req);
@@ -343,11 +349,14 @@ export async function createApp({ config, paths, logger }) {
     const text = String(body?.message?.text ?? '').replace(/\r\n/g, '\n');
     const mediaId = body?.message?.mediaId || null;
     if (mediaId && !store.media.some((m) => m.id === mediaId)) throw bad('The attachment was not found. Please upload it again.');
+    // A flow can be loaded before its files are downloaded: the message then waits for its media.
+    const pendingMedia = mediaId ? null : String(body?.pendingMedia || '').trim().slice(0, 200) || null;
     if (!text.trim() && !mediaId) throw bad('Write a message or attach a file.');
     if (text.length > 60000) throw bad('Message is too long.');
 
     const ids = [...new Set((body?.targets || []).map((t) => (typeof t === 'string' ? t : t?.id)).filter(Boolean))];
-    if (!ids.length) throw bad('Choose at least one community or group to send to.');
+    const draft = body?.active === false;
+    if (!ids.length && !draft) throw bad('Choose at least one community or group to send to.');
     const known = new Map(listChats().map((c) => [c.id, c]));
     const givenNames = new Map((body?.targets || []).filter((t) => t?.id).map((t) => [t.id, t.name]));
     const targets = ids.map((id) => ({ id, name: known.get(id)?.name || givenNames.get(id) || id }));
@@ -358,7 +367,10 @@ export async function createApp({ config, paths, logger }) {
     if (scheduleError) throw bad(scheduleError);
     const schedule = normalizeSchedule(body.schedule);
 
-    return { name, message: { text, mediaId }, targets, schedule, active: body?.active !== false };
+    const flow = String(body?.flow || '').trim().slice(0, 60) || null;
+    const linkPreview = body?.message?.linkPreview !== false;
+    if (pendingMedia && !draft) throw bad(`This message is waiting for its file (${pendingMedia}). Attach it first.`);
+    return { name, flow, pendingMedia, message: { text, mediaId, linkPreview }, targets, schedule, active: !draft };
   }
 
   api.get('/campaigns', (req, res) => {
@@ -374,6 +386,11 @@ export async function createApp({ config, paths, logger }) {
     res.json({ error: null, runs, summary: describeSchedule(schedule), timezone: scheduler.timezone });
   });
 
+  function assertHasGroups(campaign) {
+    if (campaign.pendingMedia) throw bad(`"${campaign.name}" is still waiting for its file (${campaign.pendingMedia}). Attach it first.`);
+    if (!campaign.targets.length) throw bad(`"${campaign.name}" has no groups yet. Edit it and choose where to send it first.`);
+  }
+
   function assertHasFutureRun(campaign) {
     if (campaign.active && campaign.schedule.type === 'once' && !computeNextRun(campaign.schedule, scheduler.timezone)) {
       throw bad(`That date and time has already passed (times are in ${scheduler.timezone}).`);
@@ -387,7 +404,7 @@ export async function createApp({ config, paths, logger }) {
     assertHasFutureRun(campaign);
     store.campaigns.push(campaign);
     scheduler.reschedule(campaign);
-    if (req.body?.sendNow) scheduler.runNow(campaign);
+    if (req.body?.sendNow) { assertHasGroups(campaign); scheduler.runNow(campaign); }
     res.status(201).json(serializeCampaign(campaign));
   });
 
@@ -404,14 +421,14 @@ export async function createApp({ config, paths, logger }) {
     assertHasFutureRun(candidate);
     Object.assign(campaign, input, { updatedAt: new Date().toISOString() });
     scheduler.reschedule(campaign);
-    if (req.body?.sendNow) scheduler.runNow(campaign);
+    if (req.body?.sendNow) { assertHasGroups(campaign); scheduler.runNow(campaign); }
     res.json(serializeCampaign(campaign));
   });
 
   api.post('/campaigns/:id/toggle', (req, res) => {
     const campaign = findCampaign(req.params.id);
     const active = typeof req.body?.active === 'boolean' ? req.body.active : !campaign.active;
-    if (active) assertHasFutureRun({ ...campaign, active });
+    if (active) { assertHasGroups(campaign); assertHasFutureRun({ ...campaign, active }); }
     campaign.active = active;
     campaign.updatedAt = new Date().toISOString();
     scheduler.reschedule(campaign);
@@ -420,8 +437,58 @@ export async function createApp({ config, paths, logger }) {
 
   api.post('/campaigns/:id/run', (req, res) => {
     const campaign = findCampaign(req.params.id);
+    assertHasGroups(campaign);
     const run = scheduler.runNow(campaign);
     res.json({ ...run, connected: wa.isConnected() });
+  });
+
+  // ---------- flows: a named set of messages (e.g. one webinar campaign) ----------
+  const flowCampaigns = (flow) => {
+    const list = store.campaigns.filter((c) => c.flow && c.flow === String(flow || ''));
+    if (!list.length) throw new HttpError(404, 'Flow not found.');
+    return list;
+  };
+
+  // Send every message of the flow to the same groups. Already-sent messages are left alone.
+  api.post('/flows/targets', (req, res) => {
+    const list = flowCampaigns(req.body?.flow);
+    const ids = [...new Set((req.body?.targets || []).map((t) => (typeof t === 'string' ? t : t?.id)).filter(Boolean))];
+    if (!ids.length) throw bad('Choose at least one community or group.');
+    const known = new Map(listChats().map((c) => [c.id, c]));
+    const notAllowed = ids.map((id) => known.get(id)).filter((c) => c && !c.canSend);
+    if (notAllowed.length) throw bad(`You can't post in: ${notAllowed.map((c) => c.name).join(', ')}. ${notAllowed[0].reason}`);
+    const givenNames = new Map((req.body?.targets || []).filter((t) => t?.id).map((t) => [t.id, t.name]));
+    const targets = ids.map((id) => ({ id, name: known.get(id)?.name || givenNames.get(id) || id }));
+    for (const c of list) {
+      c.targets = structuredClone(targets);
+      c.updatedAt = new Date().toISOString();
+      bus.emit('campaign', c);
+    }
+    store.touch();
+    logger.info({ flow: list[0].flow, groups: targets.length, by: req.user.username }, 'flow groups set');
+    res.json({ campaigns: list.map(serializeCampaign) });
+  });
+
+  // Switch on (or off) every scheduled message in the flow. Manual ones and dates
+  // that have already passed are skipped and reported back.
+  api.post('/flows/toggle', (req, res) => {
+    const list = flowCampaigns(req.body?.flow);
+    const active = req.body?.active !== false;
+    const skipped = [];
+    for (const c of list) {
+      if (c.schedule.type === 'manual') continue;
+      if (active) {
+        if (c.pendingMedia) { skipped.push({ name: c.name, reason: 'waiting for media' }); continue; }
+        if (!c.targets.length) { skipped.push({ name: c.name, reason: 'no groups' }); continue; }
+        if (c.schedule.type === 'once' && !computeNextRun(c.schedule, scheduler.timezone)) { skipped.push({ name: c.name, reason: 'time has passed' }); continue; }
+      }
+      c.active = active;
+      c.updatedAt = new Date().toISOString();
+      scheduler.reschedule(c);
+    }
+    store.touch();
+    logger.info({ flow: list[0].flow, active, skipped: skipped.length, by: req.user.username }, 'flow switched');
+    res.json({ campaigns: list.map(serializeCampaign), skipped });
   });
 
   api.post('/campaigns/:id/duplicate', (req, res) => {

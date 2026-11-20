@@ -71,6 +71,7 @@ export class Sender {
       chatName: t.name,
       text: campaign.message.text || '',
       mediaId: campaign.message.mediaId || null,
+      linkPreview: campaign.message.linkPreview !== false,
       status: missed ? 'missed' : 'queued',
       trigger,
       scheduledFor: new Date(scheduledFor).toISOString(),
@@ -188,6 +189,7 @@ export class Sender {
       const { messageId } = await this.wa.sendMessage(d.chatId, {
         text: d.text,
         media,
+        linkPreview: d.linkPreview !== false,
         simulateTyping: this.store.settings.simulateTyping,
       });
       this.#update(d, { status: 'sent', sentAt: new Date().toISOString(), messageId, error: null, notBefore: null });

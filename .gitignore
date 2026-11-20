@@ -34,3 +34,6 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Campaign media and plans (private, large)
+content/

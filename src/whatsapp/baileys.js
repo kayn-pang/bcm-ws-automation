@@ -174,6 +174,7 @@ export class BaileysDriver extends EventEmitter {
       logger: this.waLogger,
       browser: Browsers.macOS('Chrome'),
       markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: true,
       syncFullHistory: false,
       getMessage: async (key) => this.recent.get(key.id),
       cachedGroupMetadata: async (jid) => this.groups.get(jid),
@@ -348,7 +349,7 @@ export class BaileysDriver extends EventEmitter {
   }
 
   /** Send text, or a file with the text as its caption. Resolves with the WhatsApp message id. */
-  async sendMessage(jid, { text, media, simulateTyping }) {
+  async sendMessage(jid, { text, media, simulateTyping, linkPreview = true }) {
     if (!this.sock || !this.isConnected()) throw new Error('WhatsApp is not connected.');
     const sock = this.sock;
     const meta = this.groups.get(jid);
@@ -360,7 +361,8 @@ export class BaileysDriver extends EventEmitter {
 
     let content;
     if (!media) {
-      content = { text };
+      // linkPreview: null tells Baileys not to build a preview card for links in the text
+      content = linkPreview ? { text } : { text, linkPreview: null };
     } else {
       const file = { url: media.path };
       const caption = text || undefined;
