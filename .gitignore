@@ -10,6 +10,7 @@
 data/
 data-demo/
 whatsapp-auth/
+whatsapp-auth-*/
 auth_info*/
 secret.key
 db.json

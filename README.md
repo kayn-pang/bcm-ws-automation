@@ -1,6 +1,6 @@
 # Community Scheduler for WhatsApp
 
-Set a message once, pick your WhatsApp communities, choose when it goes out, and it keeps sending by itself. Every send shows up in an inbox with its status, and anything that didn't go out can be resent with one click.
+Set a message once, pick your WhatsApp communities, choose when it goes out, and it keeps sending by itself. Every send shows up in an inbox with its status, and anything that didn't go out can be resent with one click. Plan a whole campaign in Google Docs and import it in one go, and link several WhatsApp numbers for different communities.
 
 ![Schedules](docs/schedules.png)
 
@@ -8,9 +8,10 @@ Set a message once, pick your WhatsApp communities, choose when it goes out, and
 
 | Tab | What you do there |
 | --- | --- |
-| **Connect** | Link your WhatsApp number by scanning a QR code or typing an 8-character pairing code on your phone. You only do this once. |
-| **Communities** | See every community (its Announcements group and sub-groups) and every group your number is in, plus where you're allowed to post. Tick some and create a schedule for them. |
-| **Schedules** | Write the message (text, and optionally an image, video or file), pick the communities, pick when: one time, daily, weekly, monthly, "only when I click Send now", or a custom cron. Pause, edit, duplicate or send now at any time. |
+| **Connect** | Link your WhatsApp number by scanning a QR code or typing an 8-character pairing code on your phone. You only do this once. **Add another number** links more numbers (up to 10), each with its own login. |
+| **Communities** | See every community (its Announcements group and sub-groups) and every group each number is in, plus where you're allowed to post. Tick some and create a schedule for them. |
+| **Messages** | Write the message (text, and optionally an image, video or file), pick the communities, pick when: one time, daily, weekly, monthly, "only when I click Send now", or a custom cron. Pause, edit, duplicate or send now at any time. Tick several messages to **put them in a group** (one campaign), **choose groups** for all of them at once, or delete them. |
+| **Import** | Paste the link of a Google Doc (or paste the doc itself). Each heading with a date and time becomes a message; you check everything, then create them switched off. See [Importing a Google Doc](#importing-a-google-doc). |
 | **Inbox** | Every message to every community, with its status: *Queued, Sending, Sent, Delivered, Read, Failed, Missed, Cancelled*. Filter by status, schedule or community. Resend one, a selection, or all failed ones at once. |
 | **Settings** | Timezone, the pause between messages, retries, how late a missed message may still go out, and **Accounts**: who can log in. |
 
@@ -28,6 +29,21 @@ Things to know about WhatsApp Communities:
 - You can't post into the community itself. Posts go to its **Announcements** group, which reaches every member, and only **community admins** can post there. Link a number that is an admin.
 - Sub-groups and regular groups work as long as the number is allowed to send messages in them.
 - The Communities tab marks anything you can't post in, and the app won't let you pick it.
+
+### Several WhatsApp numbers
+
+Each number is linked on its own (Connect → **Add another number**). When you choose groups for a message, the picker has a **Send from** switch: tick groups on each number, and each group is sent from the number it was ticked on. One message can go to Community A from your Hong Kong number and to Community B from your Malaysia number. A group is only ever sent once, even if two of your numbers are in it. Each number sends one message at a time at its own human pace; a number that is offline doesn't hold up the others.
+
+### Importing a Google Doc
+
+Write the plan like this (the way the CRW21 broadcasts doc is written):
+
+- A heading with the date and time, e.g. **19 Nov (Thu) @ 1pm**. For several messages on one day, a heading with only the date and then a bold line per message, e.g. **Message #2 @ 8pm**. Dates like `19 Nov`, `2026-11-19`, `19/11` or `11月19日`; times like `1pm`, `7:45pm`, `13:00` or `下午1點`.
+- The message text in a table box under it. Line breaks and emoji are kept.
+- The photo or video as a Google Drive link (e.g. "Attach image: poster.jpg"), or the picture itself placed in the doc.
+- Other bullet points are kept as notes on the message. "NO IMAGE" turns the link preview off. Crossed-out headings are skipped. A message without a time ("after the Zoom ends") becomes **Send now** only.
+
+On the **Import** tab, paste the doc's link (the doc must be shared as *Anyone with the link*), or copy everything in the doc and use **Paste the document**. Check the list, choose the groups, and click **Create**. The messages arrive switched off in their group; the app downloads the Drive files in the background (photos become JPEG, videos are made WhatsApp-friendly when `ffmpeg` is installed). If a Drive file is private, click **Upload files** on the group and pick the files: each one goes to the message waiting for a file with that name. Then click **Turn on all**.
 
 ## Quick start (your own computer)
 
@@ -158,7 +174,7 @@ This app uses WhatsApp's linked-device protocol through an unofficial library. T
 
 | File or folder | What it is | Why it's secret |
 | --- | --- | --- |
-| `data/whatsapp-auth/` | Your WhatsApp login | Anyone with it can read and send messages as your number. |
+| `data/whatsapp-auth/` | Your WhatsApp login (more numbers: `data/whatsapp-auth-n_…/`) | Anyone with it can read and send messages as your number. |
 | `data/db.json` | Accounts (password hashes), schedules, history | Contains your team's logins and your message history. |
 | `data/secret.key` | Signs login sessions | With it, someone could forge a login. |
 | `data/uploads/` | Files attached to messages | Your content. |
@@ -166,7 +182,7 @@ This app uses WhatsApp's linked-device protocol through an unofficial library. T
 
 The [.gitignore](.gitignore) already keeps all of these out of Git, and the [.dockerignore](.dockerignore) keeps them out of Docker images, so `git add .` and `git push` are safe. Don't remove those lines. On Railway, put passwords in **Variables**, never in a file in the repository. If you ever do upload one of these by mistake: unlink the device in WhatsApp (*Linked devices*), change the passwords, and delete the `data` folder to start fresh.
 
-**Your data:** everything is stored in the `data/` folder (`DATA_DIR`). Back up the folder to keep your schedules. The app only talks to WhatsApp, plus GitHub (to check the current WhatsApp Web version) and any website you link to in a message (to build the link preview).
+**Your data:** everything is stored in the `data/` folder (`DATA_DIR`). Back up the folder to keep your schedules. The app only talks to WhatsApp, plus GitHub (to check the current WhatsApp Web version), any website you link to in a message (to build the link preview), and Google Docs / Google Drive when you import a doc (only Google addresses are fetched).
 
 ## Troubleshooting
 
@@ -190,8 +206,11 @@ src/
   app.js              HTTP API, login, live updates (Server-Sent Events)
   scheduler.js        finds due schedules every 15 s, works out the next run
   schedule.js         one-time / daily / weekly / monthly / cron rules, timezone aware
-  sender.js           the outbox: one message at a time, pacing, retries, receipts, missed
+  sender.js           the outbox: one message at a time per number, pacing, retries, receipts, missed
   store.js            JSON file storage in data/db.json
+  docimport/          read a Google Doc (link, pasted HTML or Markdown) into messages; Google-only downloads
+  media/prepare.js    make photos and videos WhatsApp-friendly with ffmpeg
+  whatsapp/hub.js     several numbers, one driver each
   whatsapp/baileys.js real WhatsApp connection (QR or pairing code)
   whatsapp/mock.js    pretend WhatsApp for demo mode and tests
 public/               the dashboard (plain HTML, CSS, JS; no build step)

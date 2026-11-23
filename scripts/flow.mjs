@@ -19,7 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { VIDEO_EXT, prepareImage, prepareVideo } from '../src/media/prepare.js';
 
 const [cmd, dirArg, ...rest] = process.argv.slice(2);
 const replace = rest.includes('--replace');
@@ -31,10 +31,6 @@ const dir = path.resolve(dirArg);
 const flow = JSON.parse(fs.readFileSync(path.join(dir, 'flow.json'), 'utf8'));
 const originalDir = path.join(dir, 'original');
 const preparedDir = path.join(dir, 'prepared');
-
-const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.3gp', '.webm', '.mkv']);
-const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.gif']);
-const MAX_VIDEO_MB = 16;
 
 const norm = (s) => s.normalize('NFC').toLowerCase().replace(/[\s_\-()]+/g, '');
 function walk(d) {
@@ -58,44 +54,9 @@ const preparedName = (i, name) => {
   return `${String(i + 1).padStart(2, '0')}-${path.parse(name).name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '')}${ext}`;
 };
 const mb = (p) => fs.statSync(p).size / 1048576;
-const run = (bin, args) => execFileSync(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-
 function isRealMedia(file) {
   const head = fs.readFileSync(file).subarray(0, 64).toString('latin1');
   return !/^\s*<(!doctype|html)/i.test(head); // a Google sign-in page saved as a file
-}
-
-function prepareImage(src, out) {
-  // JPEG, sRGB, max 2048 px on the long side, transparent areas become white.
-  run('ffmpeg', ['-y', '-v', 'error', '-i', src, '-f', 'lavfi', '-i', 'color=white',
-    '-filter_complex', "[0:v]scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease,format=rgba[fg];"
-      + '[1:v][fg]scale2ref[bg][fg2];[bg][fg2]overlay=format=auto,format=yuvj420p',
-    '-frames:v', '1', '-q:v', '3', out]);
-  if (fs.statSync(out).size === 0) throw new Error('empty output');
-}
-
-function prepareVideo(src, out) {
-  const probe = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', src]).toString());
-  const v = probe.streams.find((s) => s.codec_type === 'video');
-  const a = probe.streams.find((s) => s.codec_type === 'audio');
-  const seconds = Number(probe.format.duration) || 60;
-  const compatible = v?.codec_name === 'h264' && (!a || a.codec_name === 'aac') && mb(src) <= MAX_VIDEO_MB && /mp4/.test(probe.format.format_name);
-  if (compatible) {
-    // Already fine: only move the index to the front so it plays while downloading.
-    run('ffmpeg', ['-y', '-v', 'error', '-i', src, '-c', 'copy', '-movflags', '+faststart', out]);
-    return 'kept quality';
-  }
-  // Re-encode to fit about 15 MB.
-  const totalKbps = Math.floor((15 * 8192) / seconds);
-  const audioKbps = a ? 96 : 0;
-  const videoKbps = Math.max(300, Math.min(2500, totalKbps - audioKbps));
-  run('ffmpeg', ['-y', '-v', 'error', '-i', src,
-    '-vf', "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))'",
-    '-c:v', 'libx264', '-preset', 'medium', '-profile:v', 'main', '-pix_fmt', 'yuv420p',
-    '-b:v', `${videoKbps}k`, '-maxrate', `${Math.round(videoKbps * 1.5)}k`, '-bufsize', `${videoKbps * 2}k`,
-    ...(a ? ['-c:a', 'aac', '-b:a', `${audioKbps}k`, '-ac', '2'] : ['-an']),
-    '-movflags', '+faststart', out]);
-  return `re-encoded at ${videoKbps} kbps`;
 }
 
 async function prepare() {
@@ -110,7 +71,7 @@ async function prepare() {
     const out = path.join(preparedDir, preparedName(i, m.media));
     try {
       const isVideo = VIDEO_EXT.has(path.extname(src).toLowerCase());
-      const how = isVideo ? prepareVideo(src, out) : (prepareImage(src, out), 'JPEG');
+      const how = isVideo ? await prepareVideo(src, out) : await prepareImage(src, out);
       console.log(`✓ ${path.basename(out)}  ${mb(src).toFixed(1)} MB → ${mb(out).toFixed(1)} MB (${how})`);
     } catch (err) {
       console.log(`✗ ${m.name}: could not convert ${path.basename(src)}: ${String(err.stderr || err.message).trim().split('\n').pop()}`);

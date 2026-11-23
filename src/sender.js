@@ -1,14 +1,19 @@
 import path from 'node:path';
 import { newId } from './store.js';
+import { MAIN_NUMBER } from './whatsapp/hub.js';
 
 const STATUS_RANK = { queued: 0, sending: 1, sent: 2, delivered: 3, read: 4 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const randomBetween = (min, max) => min + Math.random() * Math.max(0, max - min);
+const numberOf = (d) => d.numberId || MAIN_NUMBER;
 
 /**
  * The outbox. Every message to every community is a "delivery" row.
- * A single worker sends them one at a time, with a random pause between sends,
- * waits while WhatsApp is disconnected, retries failures, and tracks delivery receipts.
+ * Each WhatsApp number has its own worker that sends its rows one at a time, with a
+ * random pause between sends, waits while that number is disconnected, retries
+ * failures, and tracks delivery receipts. Numbers don't wait for each other.
+ *
+ * `wa` is a WhatsAppHub (see whatsapp/hub.js).
  */
 export class Sender {
   constructor({ store, wa, bus, logger, uploadsDir, retryBaseMs = 30000 }) {
@@ -18,12 +23,13 @@ export class Sender {
     this.wa = wa;
     this.bus = bus;
     this.log = logger;
-    this.wakeUp = null;
+    this.loops = new Map(); // numberId -> { wakeUp }
     this.running = false;
     this.earlyAcks = new Map(); // receipts that arrive before we know the message id
 
     wa.on('ack', (ack) => this.#handleAck(ack));
-    wa.on('state', (state) => { if (state.status === 'connected') this.kick(); });
+    wa.on('state', (state) => { if (state.status === 'connected') this.kick(state.numberId); });
+    wa.on('numbers', () => this.#syncLoops());
   }
 
   start() {
@@ -38,7 +44,7 @@ export class Sender {
     }
     this.store.touch();
     this.running = true;
-    this.#loop().catch((err) => this.log.error({ err }, 'sender loop crashed'));
+    this.#syncLoops();
   }
 
   stop() {
@@ -46,15 +52,35 @@ export class Sender {
     this.kick();
   }
 
-  kick() {
-    if (this.wakeUp) this.wakeUp();
+  /** Wake one number's worker, or all of them. */
+  kick(numberId) {
+    for (const [id, loop] of this.loops) if (!numberId || id === numberId) loop.wakeUp?.();
   }
 
-  #wait(ms) {
+  /** One worker per number. Rows of a number that no longer exists can never go out. */
+  #syncLoops() {
+    if (!this.running) return;
+    for (const id of this.wa.ids()) {
+      if (this.loops.has(id)) continue;
+      const loop = { wakeUp: null };
+      this.loops.set(id, loop);
+      this.#loop(id, loop)
+        .catch((err) => this.log.error({ err, number: id }, 'sender loop crashed'))
+        .finally(() => this.loops.delete(id));
+    }
+    for (const d of this.store.deliveries) {
+      if (d.status === 'queued' && !this.wa.has(numberOf(d))) {
+        this.#update(d, { status: 'failed', error: 'The WhatsApp number for this message was removed. Resend it from another number.', notBefore: null });
+      }
+    }
+    this.kick();
+  }
+
+  #wait(loop, ms) {
     return new Promise((resolve) => {
       const t = setTimeout(done, ms);
       function done() { clearTimeout(t); resolve(); }
-      this.wakeUp = done;
+      loop.wakeUp = done;
     });
   }
 
@@ -67,6 +93,8 @@ export class Sender {
       runId,
       campaignId: campaign.id,
       campaignName: campaign.name,
+      numberId: t.numberId || MAIN_NUMBER,
+      fromPhone: null,
       chatId: t.id,
       chatName: t.name,
       text: campaign.message.text || '',
@@ -97,6 +125,7 @@ export class Sender {
     const changed = [];
     for (const d of this.store.deliveries) {
       if (!ids.includes(d.id) || d.status === 'queued' || d.status === 'sending') continue;
+      if (!this.wa.has(numberOf(d))) continue; // its number was removed
       Object.assign(d, {
         status: 'queued', trigger: 'resend', scheduledFor: now, updatedAt: now, attempts: 0,
         error: null, notBefore: null, messageId: null, sentAt: null, deliveredAt: null, readAt: null,
@@ -123,19 +152,19 @@ export class Sender {
     return count;
   }
 
-  #nextQueued() {
+  #nextQueued(numberId) {
     const now = Date.now();
     let best = null;
     for (const d of this.store.deliveries) {
-      if (d.status !== 'queued') continue;
+      if (d.status !== 'queued' || numberOf(d) !== numberId) continue;
       if (d.notBefore && Date.parse(d.notBefore) > now) continue;
       if (!best || d.scheduledFor < best.scheduledFor) best = d;
     }
     return best;
   }
 
-  #hasRetryPending() {
-    return this.store.deliveries.some((d) => d.status === 'queued' && d.notBefore);
+  #hasRetryPending(numberId) {
+    return this.store.deliveries.some((d) => d.status === 'queued' && d.notBefore && numberOf(d) === numberId);
   }
 
   #update(d, patch) {
@@ -144,15 +173,15 @@ export class Sender {
     this.bus.emit('delivery', d);
   }
 
-  async #loop() {
-    while (this.running) {
-      if (!this.wa.isConnected()) {
-        await this.#wait(10000);
+  async #loop(numberId, loop) {
+    while (this.running && this.wa.has(numberId)) {
+      if (!this.wa.isConnected(numberId)) {
+        await this.#wait(loop, 10000);
         continue;
       }
-      const d = this.#nextQueued();
+      const d = this.#nextQueued(numberId);
       if (!d) {
-        await this.#wait(this.#hasRetryPending() ? Math.min(5000, this.retryBaseMs) : 60000);
+        await this.#wait(loop, this.#hasRetryPending(numberId) ? Math.min(5000, this.retryBaseMs) : 60000);
         continue;
       }
       const settings = this.store.settings;
@@ -165,7 +194,7 @@ export class Sender {
         continue;
       }
       await this.#sendOne(d);
-      if (this.#nextQueued()) {
+      if (this.#nextQueued(numberId)) {
         await sleep(randomBetween(settings.minDelaySec, settings.maxDelaySec) * 1000);
       }
     }
@@ -183,10 +212,10 @@ export class Sender {
   }
 
   async #sendOne(d) {
-    this.#update(d, { status: 'sending', attempts: d.attempts + 1 });
+    this.#update(d, { status: 'sending', attempts: d.attempts + 1, fromPhone: this.wa.phoneOf(numberOf(d)) });
     try {
       const media = this.#media(d);
-      const { messageId } = await this.wa.sendMessage(d.chatId, {
+      const { messageId } = await this.wa.sendMessage(numberOf(d), d.chatId, {
         text: d.text,
         media,
         linkPreview: d.linkPreview !== false,

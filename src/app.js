@@ -12,6 +12,10 @@ import { Scheduler } from './scheduler.js';
 import { computeNextRun, computeNextRuns, describeSchedule, normalizeSchedule, validateSchedule } from './schedule.js';
 import { BaileysDriver } from './whatsapp/baileys.js';
 import { MockDriver } from './whatsapp/mock.js';
+import { WhatsAppHub, MAIN_NUMBER } from './whatsapp/hub.js';
+import { parseDocument } from './docimport/parse.js';
+import { ImportError, fetchGoogleDoc, downloadDriveFile, downloadImage } from './docimport/fetch.js';
+import { prepareForWhatsApp } from './media/prepare.js';
 
 const SESSION_COOKIE = 'cs_session';
 const MAX_UPLOAD_MB = 64;
@@ -45,6 +49,16 @@ function isValidTimezone(tz) {
   }
 }
 
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const cleanFlow = (s) => String(s || '').trim().slice(0, 60);
+
+const EXT_TYPES = {
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic',
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.m4v': 'video/mp4', '.3gp': 'video/3gpp', '.webm': 'video/webm',
+  '.pdf': 'application/pdf',
+};
+const typeFromName = (name = '') => EXT_TYPES[path.extname(name).toLowerCase()] || 'application/octet-stream';
+
 function mediaKind(mimetype = '') {
   if (/^image\/(jpeg|png|webp)$/.test(mimetype)) return 'image';
   if (/^video\/(mp4|3gpp|quicktime)$/.test(mimetype)) return 'video';
@@ -62,28 +76,42 @@ export async function createApp({ config, paths, logger }) {
     store.touch();
   }
 
-  const wa = config.driver === 'mock'
-    ? new MockDriver({ dataDir: config.dataDir, logger, failRate: config.mockFailRate })
-    : new BaileysDriver({ authDir: paths.auth, logger });
+  // One WhatsApp login per number. The first number keeps data/whatsapp-auth.
+  const authDirOf = (id) => (id === MAIN_NUMBER ? paths.auth : path.join(config.dataDir, `whatsapp-auth-${id}`));
+  const makeDriver = (number) => {
+    const log = logger.child({ number: number.id });
+    return config.driver === 'mock'
+      ? new MockDriver({ dataDir: config.dataDir, logger: log, failRate: config.mockFailRate, numberId: number.id })
+      : new BaileysDriver({ authDir: authDirOf(number.id), logger: log });
+  };
+  const wa = new WhatsAppHub({ store, makeDriver, logger });
   const sender = new Sender({ store, wa, bus, logger, uploadsDir: paths.uploads, retryBaseMs: config.retryBaseMs });
   const scheduler = new Scheduler({ store, sender, bus, logger, tickMs: config.tickMs, uploadsDir: paths.uploads });
 
-  // Remember the last known list of groups so schedules can be edited while offline.
+  // Remember the last known list of groups per number so messages can be edited while offline.
+  if (!store.data.chatsByNumber) {
+    store.data.chatsByNumber = store.data.chatsCache ? { [MAIN_NUMBER]: store.data.chatsCache } : {};
+    store.touch();
+  }
+  const numberOf = (t) => t.numberId || MAIN_NUMBER;
   wa.on('state', (state) => bus.emit('wa', state));
-  wa.on('chats', (chats) => {
+  wa.on('numbers', (list) => bus.emit('numbers', list));
+  wa.on('chats', ({ numberId, chats }) => {
     if (chats.length) {
-      store.data.chatsCache = chats;
+      store.data.chatsByNumber[numberId] = chats;
       // keep stored target names in sync with renamed groups
       const byId = new Map(chats.map((c) => [c.id, c.name]));
-      for (const c of store.campaigns) for (const t of c.targets) if (byId.has(t.id)) t.name = byId.get(t.id);
+      for (const c of store.campaigns) {
+        for (const t of c.targets) if (numberOf(t) === numberId && byId.has(t.id)) t.name = byId.get(t.id);
+      }
       store.touch();
     }
-    bus.emit('chats', chats.length ? chats : store.data.chatsCache || []);
+    bus.emit('chats', { numberId, chats: chats.length ? chats : store.data.chatsByNumber[numberId] || [] });
   });
 
-  const listChats = () => {
-    const live = wa.isConnected() ? wa.listChats() : [];
-    return live.length ? live : store.data.chatsCache || [];
+  const listChats = (numberId = MAIN_NUMBER) => {
+    const live = wa.isConnected(numberId) ? wa.listChats(numberId) : [];
+    return live.length ? live : store.data.chatsByNumber[numberId] || [];
   };
 
   // ---------- accounts & login ----------
@@ -124,7 +152,10 @@ export async function createApp({ config, paths, logger }) {
     res.setHeader('Referrer-Policy', 'same-origin');
     next();
   });
-  app.use(express.json({ limit: '2mb' }));
+  // A pasted Google Doc can be large (pictures included), so its route takes more.
+  const jsonSmall = express.json({ limit: '2mb' });
+  const jsonLarge = express.json({ limit: '25mb' });
+  app.use((req, res, next) => (req.path === '/api/import/parse' ? jsonLarge : jsonSmall)(req, res, next));
   app.use(express.static(path.join(ROOT_DIR, 'public'), { index: 'index.html' }));
 
   const api = express.Router();
@@ -139,9 +170,12 @@ export async function createApp({ config, paths, logger }) {
   api.get('/health', (req, res) => res.json({ ok: true }));
   // For uptime monitors / the disconnect alert: 200 when WhatsApp is connected, 503 when not.
   // Public on purpose, so it reveals only the connection status (no number, no names).
+  // With several numbers: 200 only when every number that has been linked is connected.
   api.get('/health/whatsapp', (req, res) => {
-    const { status } = wa.getState();
-    res.status(status === 'connected' ? 200 : 503).json({ whatsapp: status === 'connected' ? 'connected' : 'not_connected' });
+    const watched = wa.list().filter((n) => n.status !== 'idle');
+    const connected = watched.filter((n) => n.status === 'connected').length;
+    const ok = watched.length > 0 && connected === watched.length;
+    res.status(ok ? 200 : 503).json({ whatsapp: ok ? 'connected' : 'not_connected', connected, numbers: watched.length });
   });
 
   api.get('/session', (req, res) => {
@@ -231,6 +265,7 @@ export async function createApp({ config, paths, logger }) {
     const send = (type) => (data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
     const handlers = {
       wa: send('wa'),
+      numbers: send('numbers'),
       chats: send('chats'),
       delivery: send('delivery'),
       campaign: (c) => send('campaign')(serializeCampaign(c)),
@@ -260,38 +295,89 @@ export async function createApp({ config, paths, logger }) {
   }
 
   api.get('/state', (req, res) => {
-    res.json({ wa: wa.getState(), settings: store.settings, stats: stats(), demo: config.isDemo, dataDir: config.dataDir });
+    res.json({ wa: wa.getState(MAIN_NUMBER), numbers: wa.list(), settings: store.settings, stats: stats(), demo: config.isDemo, dataDir: config.dataDir });
   });
 
-  // ---------- WhatsApp connection ----------
-  api.post('/wa/connect', async (req, res) => {
+  // ---------- WhatsApp numbers ----------
+  const numberParam = (req) => {
+    const id = req.params.id || MAIN_NUMBER;
+    if (!wa.has(id)) throw new HttpError(404, 'That WhatsApp number was removed.');
+    return id;
+  };
+  const numberState = (id) => ({ ...wa.list().find((n) => n.id === id) });
+
+  api.get('/numbers', (req, res) => res.json({ numbers: wa.list() }));
+
+  api.post('/numbers', (req, res) => {
+    if (wa.ids().length >= 10) throw bad('You can link up to 10 numbers.');
+    const number = wa.add(req.body?.label);
+    logger.info({ number: number.id, by: req.user.username }, 'WhatsApp number added');
+    res.status(201).json(number);
+  });
+
+  api.put('/numbers/:id', (req, res) => res.json(wa.rename(numberParam(req), req.body?.label)));
+
+  api.delete('/numbers/:id', async (req, res) => {
+    const id = numberParam(req);
+    if (id === MAIN_NUMBER) throw bad('The first number can be unlinked, but not removed.');
+    const using = store.campaigns.filter((c) => c.targets.some((t) => numberOf(t) === id));
+    if (using.length) {
+      throw bad(`${plural(using.length, 'message')} still send from this number (${using.slice(0, 3).map((c) => `"${c.name}"`).join(', ')}${using.length > 3 ? '…' : ''}). Choose groups on another number for them first.`);
+    }
+    logger.warn({ number: id, by: req.user.username }, 'WhatsApp number removed; its saved login was deleted');
+    await wa.remove(id);
+    delete store.data.chatsByNumber[id];
+    store.touch();
+    res.json({ ok: true });
+  });
+
+  const connectNumber = async (req, res) => {
+    const id = numberParam(req);
     const method = req.body?.method === 'code' ? 'code' : 'qr';
-    logger.info({ by: req.user.username, method }, 'WhatsApp link started from the dashboard');
+    logger.info({ by: req.user.username, method, number: id }, 'WhatsApp link started from the dashboard');
     try {
-      await wa.connect({ method, phone: req.body?.phone });
+      await wa.driver(id).connect({ method, phone: req.body?.phone });
     } catch (err) {
       throw bad(err.message);
     }
-    res.json(wa.getState());
-  });
-  api.post('/wa/cancel', (req, res) => {
-    wa.cancel();
-    res.json(wa.getState());
-  });
-  api.post('/wa/logout', async (req, res) => {
-    logger.warn({ by: req.user.username }, 'WhatsApp unlinked from the dashboard; saved login deleted');
-    await wa.logout();
-    res.json(wa.getState());
-  });
-
-  api.get('/chats', (req, res) => res.json({ chats: listChats(), live: wa.isConnected() }));
-  api.post('/chats/refresh', async (req, res) => {
+    res.json(numberState(id));
+  };
+  const cancelNumber = (req, res) => {
+    const id = numberParam(req);
+    wa.driver(id).cancel();
+    res.json(numberState(id));
+  };
+  const logoutNumber = async (req, res) => {
+    const id = numberParam(req);
+    logger.warn({ by: req.user.username, number: id }, 'WhatsApp unlinked from the dashboard; saved login deleted');
+    await wa.driver(id).logout();
+    res.json(numberState(id));
+  };
+  const refreshNumber = async (req, res) => {
+    const id = numberParam(req);
     try {
-      const chats = await wa.refreshChats();
+      const chats = await wa.driver(id).refreshChats();
       res.json({ chats, live: true });
     } catch (err) {
       throw bad(err.message);
     }
+  };
+  api.post('/numbers/:id/connect', connectNumber);
+  api.post('/numbers/:id/cancel', cancelNumber);
+  api.post('/numbers/:id/logout', logoutNumber);
+  api.get('/numbers/:id/chats', (req, res) => {
+    const id = numberParam(req);
+    res.json({ chats: listChats(id), live: wa.isConnected(id) });
+  });
+  api.post('/numbers/:id/chats/refresh', refreshNumber);
+  // The first number, under the original addresses.
+  api.post('/wa/connect', connectNumber);
+  api.post('/wa/cancel', cancelNumber);
+  api.post('/wa/logout', logoutNumber);
+  api.post('/chats/refresh', refreshNumber);
+  api.get('/chats', (req, res) => {
+    const byNumber = Object.fromEntries(wa.ids().map((id) => [id, { chats: listChats(id), live: wa.isConnected(id) }]));
+    res.json({ chats: byNumber[MAIN_NUMBER].chats, live: byNumber[MAIN_NUMBER].live, byNumber });
   });
 
   // ---------- media ----------
@@ -329,7 +415,7 @@ export async function createApp({ config, paths, logger }) {
     res.setHeader('Content-Type', media.mimetype);
     res.setHeader('Content-Security-Policy', 'sandbox'); // never run an uploaded file as a page
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(media.fileName)}`);
-    res.sendFile(path.join(paths.uploads, media.file));
+    res.sendFile(media.file, { root: paths.uploads }); // root: works even if the app folder is inside a hidden folder
   });
 
   // ---------- campaigns (saved, scheduled messages) ----------
@@ -354,23 +440,45 @@ export async function createApp({ config, paths, logger }) {
     if (!text.trim() && !mediaId) throw bad('Write a message or attach a file.');
     if (text.length > 60000) throw bad('Message is too long.');
 
-    const ids = [...new Set((body?.targets || []).map((t) => (typeof t === 'string' ? t : t?.id)).filter(Boolean))];
     const draft = body?.active === false;
-    if (!ids.length && !draft) throw bad('Choose at least one community or group to send to.');
-    const known = new Map(listChats().map((c) => [c.id, c]));
-    const givenNames = new Map((body?.targets || []).filter((t) => t?.id).map((t) => [t.id, t.name]));
-    const targets = ids.map((id) => ({ id, name: known.get(id)?.name || givenNames.get(id) || id }));
-    const notAllowed = ids.map((id) => known.get(id)).filter((c) => c && !c.canSend);
-    if (notAllowed.length) throw bad(`You can't post in: ${notAllowed.map((c) => c.name).join(', ')}. ${notAllowed[0].reason}`);
+    const targets = resolveTargets(body?.targets);
+    if (!targets.length && !draft) throw bad('Choose at least one community or group to send to.');
 
     const scheduleError = validateSchedule(body?.schedule);
     if (scheduleError) throw bad(scheduleError);
     const schedule = normalizeSchedule(body.schedule);
 
-    const flow = String(body?.flow || '').trim().slice(0, 60) || null;
+    const flow = cleanFlow(body?.flow) || null;
+    const note = String(body?.note ?? '').trim().slice(0, 1000) || null;
     const linkPreview = body?.message?.linkPreview !== false;
     if (pendingMedia && !draft) throw bad(`This message is waiting for its file (${pendingMedia}). Attach it first.`);
-    return { name, flow, pendingMedia, message: { text, mediaId, linkPreview }, targets, schedule, active: !draft };
+    return { name, flow, note, pendingMedia, message: { text, mediaId, linkPreview }, targets, schedule, active: !draft };
+  }
+
+  /**
+   * Targets are { id: group id, numberId: which WhatsApp number sends to it }.
+   * A plain id (or no numberId) means the first number. Each group gets one sender:
+   * if the same group is picked on two numbers, the last one wins.
+   */
+  function resolveTargets(raw) {
+    const picked = new Map();
+    for (const t of Array.isArray(raw) ? raw : []) {
+      const id = typeof t === 'string' ? t : t?.id;
+      if (!id || typeof id !== 'string') continue;
+      const numberId = (typeof t === 'object' && t.numberId) || MAIN_NUMBER;
+      if (!wa.has(numberId)) throw bad('One of the chosen WhatsApp numbers was removed. Choose the groups again.');
+      picked.delete(id);
+      picked.set(id, { id, numberId, given: typeof t === 'object' ? t.name : null });
+    }
+    const known = new Map(wa.ids().map((n) => [n, new Map(listChats(n).map((c) => [c.id, c]))]));
+    const notAllowed = [];
+    const targets = [...picked.values()].map(({ id, numberId, given }) => {
+      const chat = known.get(numberId).get(id);
+      if (chat && !chat.canSend) notAllowed.push(chat);
+      return { id, numberId, name: chat?.name || String(given || '').slice(0, 200) || id };
+    });
+    if (notAllowed.length) throw bad(`You can't post in: ${notAllowed.map((c) => c.name).join(', ')}. ${notAllowed[0].reason}`);
+    return targets;
   }
 
   api.get('/campaigns', (req, res) => {
@@ -420,6 +528,7 @@ export async function createApp({ config, paths, logger }) {
     const candidate = { ...campaign, ...input };
     assertHasFutureRun(candidate);
     Object.assign(campaign, input, { updatedAt: new Date().toISOString() });
+    if (campaign.message.mediaId) Object.assign(campaign, { mediaSource: null, mediaStatus: null, mediaError: null });
     scheduler.reschedule(campaign);
     if (req.body?.sendNow) { assertHasGroups(campaign); scheduler.runNow(campaign); }
     res.json(serializeCampaign(campaign));
@@ -439,7 +548,7 @@ export async function createApp({ config, paths, logger }) {
     const campaign = findCampaign(req.params.id);
     assertHasGroups(campaign);
     const run = scheduler.runNow(campaign);
-    res.json({ ...run, connected: wa.isConnected() });
+    res.json({ ...run, connected: campaign.targets.every((t) => wa.isConnected(numberOf(t))) });
   });
 
   // ---------- flows: a named set of messages (e.g. one webinar campaign) ----------
@@ -449,24 +558,78 @@ export async function createApp({ config, paths, logger }) {
     return list;
   };
 
-  // Send every message of the flow to the same groups. Already-sent messages are left alone.
-  api.post('/flows/targets', (req, res) => {
-    const list = flowCampaigns(req.body?.flow);
-    const ids = [...new Set((req.body?.targets || []).map((t) => (typeof t === 'string' ? t : t?.id)).filter(Boolean))];
-    if (!ids.length) throw bad('Choose at least one community or group.');
-    const known = new Map(listChats().map((c) => [c.id, c]));
-    const notAllowed = ids.map((id) => known.get(id)).filter((c) => c && !c.canSend);
-    if (notAllowed.length) throw bad(`You can't post in: ${notAllowed.map((c) => c.name).join(', ')}. ${notAllowed[0].reason}`);
-    const givenNames = new Map((req.body?.targets || []).filter((t) => t?.id).map((t) => [t.id, t.name]));
-    const targets = ids.map((id) => ({ id, name: known.get(id)?.name || givenNames.get(id) || id }));
+  const setTargets = (list, targets) => {
     for (const c of list) {
       c.targets = structuredClone(targets);
       c.updatedAt = new Date().toISOString();
       bus.emit('campaign', c);
     }
     store.touch();
-    logger.info({ flow: list[0].flow, groups: targets.length, by: req.user.username }, 'flow groups set');
+  };
+  const describeTargets = (targets) => {
+    const numbers = new Set(targets.map(numberOf));
+    return { groups: targets.length, numbers: numbers.size };
+  };
+
+  // Send every message of the flow to the same groups. Already-sent messages are left alone.
+  api.post('/flows/targets', (req, res) => {
+    const list = flowCampaigns(req.body?.flow);
+    const targets = resolveTargets(req.body?.targets);
+    if (!targets.length) throw bad('Choose at least one community or group.');
+    setTargets(list, targets);
+    logger.info({ flow: list[0].flow, ...describeTargets(targets), by: req.user.username }, 'flow groups set');
     res.json({ campaigns: list.map(serializeCampaign) });
+  });
+
+  api.post('/flows/rename', (req, res) => {
+    const list = flowCampaigns(req.body?.flow);
+    const name = cleanFlow(req.body?.name);
+    if (!name) throw bad('Give the group a name.');
+    for (const c of list) {
+      c.flow = name;
+      c.updatedAt = new Date().toISOString();
+      bus.emit('campaign', c);
+    }
+    store.touch();
+    res.json({ campaigns: list.map(serializeCampaign) });
+  });
+
+  // ---------- several selected messages at once ----------
+  const pickCampaigns = (ids) => {
+    const wanted = new Set(Array.isArray(ids) ? ids : []);
+    const list = store.campaigns.filter((c) => wanted.has(c.id));
+    if (!list.length) throw bad('Select at least one message.');
+    return list;
+  };
+
+  // Put the selected messages in a group (a "flow"), or take them out of it (flow: null).
+  api.post('/campaigns/group', (req, res) => {
+    const list = pickCampaigns(req.body?.ids);
+    const flow = cleanFlow(req.body?.flow) || null;
+    for (const c of list) {
+      c.flow = flow;
+      c.updatedAt = new Date().toISOString();
+      bus.emit('campaign', c);
+    }
+    store.touch();
+    logger.info({ flow, messages: list.length, by: req.user.username }, flow ? 'messages grouped' : 'messages ungrouped');
+    res.json({ campaigns: list.map(serializeCampaign) });
+  });
+
+  api.post('/campaigns/targets', (req, res) => {
+    const list = pickCampaigns(req.body?.ids);
+    const targets = resolveTargets(req.body?.targets);
+    if (!targets.length) throw bad('Choose at least one community or group.');
+    setTargets(list, targets);
+    logger.info({ messages: list.length, ...describeTargets(targets), by: req.user.username }, 'groups set for selected messages');
+    res.json({ campaigns: list.map(serializeCampaign) });
+  });
+
+  api.post('/campaigns/delete', (req, res) => {
+    const list = pickCampaigns(req.body?.ids);
+    for (const c of list) removeCampaign(c);
+    logger.info({ messages: list.length, by: req.user.username }, 'messages deleted');
+    res.json({ count: list.length });
   });
 
   // Switch on (or off) every scheduled message in the flow. Manual ones and dates
@@ -498,6 +661,9 @@ export async function createApp({ config, paths, logger }) {
       ...structuredClone(src),
       id: newId('c_'), name: `${src.name} (copy)`, active: false,
       nextRunAt: null, lastRunAt: null, lastRunId: null, runCount: 0, createdAt: now, updatedAt: now,
+      mediaStatus: null,
+      // a file still being prepared belongs to the original only
+      mediaSource: src.mediaSource?.type === 'file' ? null : structuredClone(src.mediaSource ?? null),
     };
     store.campaigns.push(copy);
     store.touch();
@@ -505,19 +671,227 @@ export async function createApp({ config, paths, logger }) {
     res.status(201).json(serializeCampaign(copy));
   });
 
-  api.delete('/campaigns/:id', (req, res) => {
-    const campaign = findCampaign(req.params.id);
+  function removeCampaign(campaign) {
     store.data.campaigns = store.campaigns.filter((c) => c.id !== campaign.id);
     // stop anything of this schedule that hasn't gone out yet
     sender.cancel(store.deliveries.filter((d) => d.campaignId === campaign.id && d.status === 'queued').map((d) => d.id));
     store.touch();
     bus.emit('campaignDeleted', { id: campaign.id });
+  }
+
+  api.delete('/campaigns/:id', (req, res) => {
+    removeCampaign(findCampaign(req.params.id));
     res.json({ ok: true });
   });
 
+  // ---------- import a campaign plan from Google Docs ----------
+  const importError = async (fn) => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof ImportError) throw bad(err.message);
+      throw err;
+    }
+  };
+
+  /** Save a picture that came inside a pasted doc (data: URL) as an attachment. */
+  function saveDataImage(dataUrl, name) {
+    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/s.exec(dataUrl);
+    if (!m) return null;
+    const buffer = Buffer.from(m[2], 'base64');
+    if (!buffer.length || buffer.length > MAX_UPLOAD_MB * 1048576) return null;
+    const ext = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[m[1]];
+    const media = {
+      id: newId('m_'), file: `${newId('f_')}${ext}`, fileName: name || `picture${ext}`, mimetype: m[1],
+      size: buffer.length, kind: mediaKind(m[1]), createdAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(path.join(paths.uploads, media.file), buffer);
+    store.media.push(media);
+    store.touch();
+    return media;
+  }
+
+  api.post('/import/parse', async (req, res) => {
+    const { url, html, text } = req.body || {};
+    let source;
+    if (url) source = await importError(() => fetchGoogleDoc(url));
+    else if (typeof html === 'string' || typeof text === 'string') source = { html, text };
+    else throw bad('Paste the link of a Google Doc, or paste the document itself.');
+    const result = parseDocument(source, { timezone: scheduler.timezone });
+    for (const m of result.messages) {
+      if (m.media?.source === 'image' && /^data:/.test(m.media.url || '')) {
+        const saved = saveDataImage(m.media.url, m.media.fileName);
+        m.media = saved ? { source: 'upload', mediaId: saved.id, fileName: saved.fileName, kind: saved.kind } : null;
+      }
+    }
+    if (!result.messages.length) {
+      throw bad('No messages found. Each message needs a heading with its date and time, like "19 Nov (Thu) @ 1pm", with the text under it.');
+    }
+    const flows = [...new Set(store.campaigns.map((c) => c.flow).filter(Boolean))];
+    logger.info({ messages: result.messages.length, from: url ? 'link' : 'paste', by: req.user.username }, 'Google Doc read for import');
+    res.json({ ...result, timezone: scheduler.timezone, flows });
+  });
+
+  // Create the messages, switched off. Their files download in the background.
+  api.post('/import/create', (req, res) => {
+    const flow = cleanFlow(req.body?.flow);
+    if (!flow) throw bad('Give this group of messages a name, e.g. CRW21.');
+    const items = (Array.isArray(req.body?.messages) ? req.body.messages : []).filter((m) => m && typeof m === 'object');
+    if (!items.length) throw bad('Tick at least one message to import.');
+    if (items.length > 200) throw bad('Import at most 200 messages at a time.');
+    const targets = resolveTargets(req.body?.targets);
+    const existing = new Set(store.campaigns.filter((c) => c.flow === flow).map((c) => c.name));
+    const created = [];
+    const skipped = [];
+    const now = new Date().toISOString();
+    for (const m of items) {
+      const name = String(m.name || '').trim().slice(0, 120) || 'Message';
+      if (existing.has(name)) { skipped.push({ name, reason: 'already in this group' }); continue; }
+      let schedule = !m.manual && m.date && m.time ? { type: 'once', date: String(m.date), times: [String(m.time)] } : { type: 'manual' };
+      const scheduleError = validateSchedule(schedule);
+      if (scheduleError) throw bad(`${name}: ${scheduleError}`);
+      schedule = normalizeSchedule(schedule);
+      if (schedule.type === 'once' && !computeNextRun(schedule, scheduler.timezone)) schedule = { type: 'manual' };
+
+      const text = String(m.text ?? '').replace(/\r\n/g, '\n').slice(0, 60000);
+      const media = m.media && typeof m.media === 'object' ? m.media : null;
+      let mediaId = null;
+      let mediaSource = null;
+      if (media?.source === 'upload' && store.media.some((x) => x.id === media.mediaId)) mediaId = media.mediaId;
+      else if (media?.source === 'drive' && /^[\w-]{20,200}$/.test(media.driveId || '')) {
+        mediaSource = { type: 'drive', driveId: media.driveId, fileName: String(media.fileName || '').slice(0, 200) };
+      } else if (media?.source === 'image' && /^https:\/\//.test(media.url || '') && media.url.length < 4000) {
+        mediaSource = { type: 'image', url: media.url, fileName: String(media.fileName || '').slice(0, 200) };
+      }
+      if (!text.trim() && !mediaId && !mediaSource) { skipped.push({ name, reason: 'no text or file' }); continue; }
+      const notes = (Array.isArray(m.notes) ? m.notes : []).map((n) => String(n).trim()).filter(Boolean);
+      const campaign = {
+        id: newId('c_'), name, flow,
+        note: notes.join(' · ').slice(0, 1000) || null,
+        pendingMedia: mediaSource ? (mediaSource.fileName || (mediaSource.type === 'drive' ? 'a file from Google Drive' : 'a picture from the doc')) : null,
+        mediaSource, mediaStatus: mediaSource ? 'waiting' : null, mediaError: null,
+        message: { text, mediaId, linkPreview: m.linkPreview !== false },
+        targets: structuredClone(targets), schedule, active: false,
+        nextRunAt: null, lastRunAt: null, lastRunId: null, runCount: 0, createdAt: now, updatedAt: now,
+      };
+      store.campaigns.push(campaign);
+      existing.add(name);
+      created.push(campaign);
+      scheduler.reschedule(campaign);
+    }
+    store.touch();
+    queueMedia(created.filter((c) => c.mediaSource).map((c) => c.id));
+    logger.info({ flow, created: created.length, skipped: skipped.length, ...describeTargets(targets), by: req.user.username }, 'messages imported from Google Docs');
+    res.status(201).json({ campaigns: created.map(serializeCampaign), skipped });
+  });
+
+  api.post('/campaigns/:id/fetch-media', (req, res) => {
+    const campaign = findCampaign(req.params.id);
+    if (!campaign.mediaSource) throw bad('This message has no file to download.');
+    Object.assign(campaign, { mediaStatus: 'waiting', mediaError: null });
+    store.touch();
+    bus.emit('campaign', campaign);
+    queueMedia([campaign.id]);
+    res.json(serializeCampaign(campaign));
+  });
+
+  // Files you have yourself (e.g. the Drive folder, downloaded): each one goes to the
+  // message of this flow that waits for a file with the same name.
+  const normName = (s) => String(s).normalize('NFC').toLowerCase().replace(/[\s_\-()]+/g, '');
+  api.post('/flows/media', (req, res, next) => {
+    upload.array('files', 60)(req, res, (err) => {
+      if (err) return next(bad(err.code === 'LIMIT_FILE_SIZE' ? `A file is too big (max ${MAX_UPLOAD_MB} MB).` : err.message));
+      const files = (req.files || []).map((f) => ({ ...f, name: Buffer.from(f.originalname, 'latin1').toString('utf8') }));
+      const cleanup = (list) => list.forEach((f) => fs.rm(f.path, { force: true }, () => {}));
+      let waiting;
+      try {
+        waiting = flowCampaigns(req.body?.flow).filter((c) => c.pendingMedia && !c.message.mediaId && c.mediaStatus !== 'downloading');
+      } catch (e) {
+        cleanup(files);
+        return next(e);
+      }
+      const matched = [];
+      const unmatched = [];
+      for (const f of files) {
+        const want = normName(f.name);
+        const stem = normName(path.parse(f.name).name);
+        const fits = (c) => [c.pendingMedia, c.mediaSource?.fileName].filter(Boolean).map((n) => [normName(n), normName(path.parse(n).name)]);
+        const c = waiting.find((x) => fits(x).some(([full]) => full === want))
+          || waiting.find((x) => fits(x).some(([, st]) => st === stem))
+          || waiting.find((x) => fits(x).some(([, st]) => st.length >= 3 && stem.length >= 3 && (st.includes(stem) || stem.includes(st))));
+        if (!c) { unmatched.push(f.name); cleanup([f]); continue; }
+        waiting = waiting.filter((x) => x !== c);
+        Object.assign(c, { mediaSource: { type: 'file', path: f.path, fileName: f.name, mimetype: f.mimetype }, mediaStatus: 'waiting', mediaError: null });
+        bus.emit('campaign', c);
+        matched.push({ file: f.name, campaignId: c.id, name: c.name });
+      }
+      store.touch();
+      queueMedia(matched.map((m) => m.campaignId));
+      logger.info({ flow: req.body?.flow, matched: matched.length, unmatched: unmatched.length, by: req.user.username }, 'files uploaded for a flow');
+      res.json({ matched, unmatched, stillWaiting: waiting.map((c) => ({ name: c.name, file: c.pendingMedia })) });
+    });
+  });
+
+  // One download at a time, so a big video doesn't slow sending down.
+  const mediaQueue = [];
+  let mediaBusy = false;
+  function queueMedia(ids) {
+    for (const id of ids) if (!mediaQueue.includes(id)) mediaQueue.push(id);
+    pumpMedia();
+  }
+  async function pumpMedia() {
+    if (mediaBusy) return;
+    mediaBusy = true;
+    try {
+      while (mediaQueue.length) {
+        const c = store.campaigns.find((x) => x.id === mediaQueue[0]);
+        if (c?.mediaSource && !c.message.mediaId) await fetchMediaFor(c);
+        mediaQueue.shift();
+      }
+    } finally {
+      mediaBusy = false;
+    }
+  }
+  async function fetchMediaFor(c) {
+    const update = (patch) => { Object.assign(c, patch); store.touch(); bus.emit('campaign', c); };
+    update({ mediaStatus: 'downloading', mediaError: null });
+    const tmp = path.join(paths.uploads, `${newId('tmp_')}.part`);
+    const src = c.mediaSource;
+    try {
+      const maxBytes = MAX_UPLOAD_MB * 1048576;
+      let got;
+      if (src.type === 'file') { // uploaded with "Upload files" and matched by name
+        fs.renameSync(src.path, tmp);
+        got = { contentType: src.mimetype, fileName: src.fileName };
+      } else {
+        got = src.type === 'drive' ? await downloadDriveFile(src.driveId, { maxBytes }) : await downloadImage(src.url, { maxBytes });
+        fs.writeFileSync(tmp, got.buffer);
+      }
+      const fileName = got.fileName || src.fileName || (src.type === 'image' ? 'picture.jpg' : 'file');
+      let mimetype = got.contentType.split(';')[0].trim().toLowerCase();
+      if (!mimetype || mimetype === 'application/octet-stream') mimetype = typeFromName(fileName);
+      const out = await prepareForWhatsApp(tmp, { fileName, mimetype, outBase: path.join(paths.uploads, newId('f_')) });
+      const media = {
+        id: newId('m_'), file: path.basename(out.file), fileName: out.fileName, mimetype: out.mimetype,
+        size: fs.statSync(out.file).size, kind: out.kind, createdAt: new Date().toISOString(),
+      };
+      store.media.push(media);
+      if (!store.campaigns.includes(c) || c.message.mediaId) return; // deleted, or a file was attached meanwhile
+      c.message.mediaId = media.id;
+      update({ pendingMedia: null, mediaSource: null, mediaStatus: null, mediaError: null });
+      logger.info({ campaign: c.name, file: media.fileName, size: media.size, how: out.note }, 'file from the doc attached');
+    } catch (err) {
+      logger.warn({ campaign: c.name, err: err.message }, 'could not download a file from the doc');
+      update({ mediaStatus: null, mediaError: err.message, ...(src.type === 'file' ? { mediaSource: null } : {}) });
+    } finally {
+      fs.rm(tmp, { force: true }, () => {});
+      if (c.mediaStatus === 'downloading') update({ mediaStatus: null });
+    }
+  }
+
   // ---------- inbox (every message to every community, with status) ----------
   api.get('/deliveries', (req, res) => {
-    const { status, campaignId, chatId, q } = req.query;
+    const { status, campaignId, chatId, numberId, q } = req.query;
     const limit = Math.min(Number(req.query.limit) || 100, 500);
     const offset = Number(req.query.offset) || 0;
     const statuses = status ? String(status).split(',') : null;
@@ -526,6 +900,7 @@ export async function createApp({ config, paths, logger }) {
       (!statuses || statuses.includes(d.status))
       && (!campaignId || d.campaignId === campaignId)
       && (!chatId || d.chatId === chatId)
+      && (!numberId || numberOf(d) === numberId)
       && (!needle || `${d.chatName} ${d.campaignName} ${d.text}`.toLowerCase().includes(needle)));
     matches.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
     res.json({ total: matches.length, items: matches.slice(offset, offset + limit), stats: stats() });
@@ -539,7 +914,8 @@ export async function createApp({ config, paths, logger }) {
         .map((d) => d.id);
     }
     const count = sender.resend(ids);
-    res.json({ count, connected: wa.isConnected() });
+    const waiting = new Set(store.deliveries.filter((d) => d.status === 'queued').map(numberOf));
+    res.json({ count, connected: [...waiting].every((id) => wa.isConnected(id)) });
   });
 
   api.post('/deliveries/cancel', (req, res) => {
@@ -590,13 +966,18 @@ export async function createApp({ config, paths, logger }) {
   async function start() {
     sender.start();
     scheduler.start();
-    await wa.init().catch((err) => logger.error({ err: err.message }, 'WhatsApp start failed'));
+    // downloads that were waiting (or running) when the app stopped
+    for (const c of store.campaigns) {
+      if (c.mediaSource?.type === 'file' && !fs.existsSync(c.mediaSource.path)) Object.assign(c, { mediaSource: null, mediaStatus: null, mediaError: 'The upload was interrupted. Upload the file again.' });
+    }
+    queueMedia(store.campaigns.filter((c) => c.mediaSource && !c.message.mediaId && c.mediaStatus).map((c) => c.id));
+    await wa.init();
   }
 
   async function stop() {
     scheduler.stop();
     sender.stop();
-    await wa.stop?.();
+    await wa.stop();
     store.flush();
   }
 

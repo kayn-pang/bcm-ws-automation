@@ -11,22 +11,30 @@ import { Scheduler } from '../src/scheduler.js';
 
 const logger = pino({ level: 'silent' });
 
-/** A stand-in for WhatsApp that fails the first N sends. */
+/**
+ * A stand-in for the WhatsApp hub: numbers that are connected or not,
+ * and that fail their first N sends.
+ */
 class FakeWA extends EventEmitter {
-  constructor({ failFirst = 0, connected = true } = {}) {
+  constructor({ failFirst = 0, connected = true, others = {} } = {}) {
     super();
-    this.failFirst = failFirst;
-    this.connected = connected;
+    this.numbers = { main: { failFirst, connected }, ...others };
     this.sent = [];
   }
-  isConnected() { return this.connected; }
-  async sendMessage(jid, { text }) {
-    if (this.failFirst > 0) {
-      this.failFirst--;
+  get connected() { return this.numbers.main.connected; }
+  set connected(v) { this.numbers.main.connected = v; }
+  ids() { return Object.keys(this.numbers); }
+  has(id) { return id in this.numbers; }
+  isConnected(id) { return !!this.numbers[id]?.connected; }
+  phoneOf(id) { return `phone-${id}`; }
+  async sendMessage(numberId, jid, { text }) {
+    const n = this.numbers[numberId];
+    if (n.failFirst > 0) {
+      n.failFirst--;
       throw new Error('network hiccup');
     }
     const messageId = `M${this.sent.length + 1}`;
-    this.sent.push({ jid, text, messageId });
+    this.sent.push({ numberId, jid, text, messageId });
     return { messageId };
   }
 }
@@ -105,6 +113,31 @@ test('waits while WhatsApp is disconnected, then sends', async () => {
   wa.connected = true;
   wa.emit('state', { status: 'connected' });
   await until(() => store.deliveries.every((d) => d.status === 'sent'));
+  sender.stop();
+});
+
+test('each number sends on its own: one offline number does not hold up the others', async () => {
+  const { store, wa, sender, campaign } = setup({ connected: false, others: { hk: { connected: true, failFirst: 0 } } });
+  campaign.targets = [{ id: 'a@g.us', name: 'A' }, { id: 'b@g.us', name: 'B', numberId: 'hk' }];
+  sender.start();
+  sender.createRun(campaign, { trigger: 'manual' });
+  await until(() => store.deliveries.find((d) => d.chatId === 'b@g.us').status === 'sent');
+  assert.equal(store.deliveries.find((d) => d.chatId === 'a@g.us').status, 'queued');
+  assert.deepEqual(wa.sent.map((x) => [x.numberId, x.jid]), [['hk', 'b@g.us']]);
+  assert.equal(store.deliveries.find((d) => d.chatId === 'b@g.us').fromPhone, 'phone-hk');
+
+  wa.connected = true;
+  wa.emit('state', { numberId: 'main', status: 'connected' });
+  await until(() => store.deliveries.every((d) => d.status === 'sent'));
+  assert.equal(store.deliveries.find((d) => d.chatId === 'a@g.us').numberId, 'main');
+
+  // a number that is removed: its waiting messages fail instead of waiting forever
+  sender.createRun({ ...campaign, targets: [{ id: 'c@g.us', name: 'C', numberId: 'hk' }] }, { trigger: 'manual' });
+  wa.numbers.hk.connected = false;
+  delete wa.numbers.hk;
+  wa.emit('numbers', []);
+  await until(() => store.deliveries.find((d) => d.chatId === 'c@g.us').status === 'failed');
+  assert.match(store.deliveries.find((d) => d.chatId === 'c@g.us').error, /removed/);
   sender.stop();
 });
 
