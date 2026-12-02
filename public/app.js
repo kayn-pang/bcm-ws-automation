@@ -49,6 +49,11 @@ const ICONS = {
   arrow: '<path d="M5 12h14M12 5l7 7-7 7"/>',
   doc: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
   folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  back: '<path d="m15 18-6-6 6-6"/>',
+  chevron: '<path d="m9 18 6-6-6-6"/>',
+  box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
   layers: '<path d="m12 2 10 5-10 5L2 7l10-5z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/>',
 };
@@ -77,12 +82,20 @@ const S = {
   stats: { counts: {}, sent24h: 0 },
   dataDir: '',
   campaigns: [],
+  flows: {}, // round name -> { project, webinarDate, webinarTime, from }
+  projects: [], // every project name, including ones without rounds yet
+  folders: [], // the big groups (e.g. BCM, Hero Ladies) that projects sit in
+  projectFolders: {}, // project name -> folder name (projects in no folder are left out)
   route: '',
   params: new URLSearchParams(),
   connectMethod: 'qr',
   numberId: MAIN, // number shown on Connect and Communities
-  communities: { q: '', filter: 'all', selected: new Map() }, // chat id -> number id
-  messages: { selected: new Set() },
+  // allPhones: with several numbers, show every number's communities together (else only S.numberId's)
+  communities: { q: '', filter: 'all', selected: new Map(), allPhones: true }, // selected: chat id -> number id
+  // project: which project's rounds Messages shows ('all', a name, or '' for none); open: round -> shown or folded
+  // view: 'cards' or 'list' (one line per message, by day)
+  // folder: the folder open (a name, '' for "Not in a folder", null for the list of folders)
+  messages: { selected: new Set(), project: localStorage.getItem('cs.project') ?? 'all', folder: localStorage.getItem('cs.folder'), open: new Map(), view: localStorage.getItem('cs.view') || 'cards' },
   imp: null, // the Google Docs import being reviewed
   inbox: { items: [], total: 0, filters: { status: '', campaignId: '', chatId: '', numberId: '', q: '' }, selected: new Set(), limit: 100, loading: false },
   onChats: new Set(), // open pickers that redraw when group lists change
@@ -610,6 +623,21 @@ function chatTree(chats) {
   return { tree, groups: chats.filter((c) => c.type === 'group') };
 }
 const chatLabel = (c) => (c.type === 'announcement' ? 'Announcements' : c.name);
+/** Every number's chats as one list; each chat says which numbers are in it (on) and how it looks from each (per). */
+function mergedChats() {
+  const byId = new Map();
+  for (const n of S.numbers) {
+    for (const c of chatsOf(n.id)) {
+      if (!byId.has(c.id)) byId.set(c.id, { ...c, on: [], per: {}, canSend: false, isAdmin: false });
+      const m = byId.get(c.id);
+      m.on.push(n.id);
+      m.per[n.id] = c;
+      if (c.canSend) m.canSend = true;
+      if (c.isAdmin) m.isAdmin = true;
+    }
+  }
+  return [...byId.values()];
+}
 const chatFullName = (c, chats = []) => {
   if (c.type !== 'announcement') return c.name;
   return `${chats.find((p) => p.id === c.parentId)?.name || c.name} · Announcements`;
@@ -619,7 +647,7 @@ views.communities = {
   mount(el) {
     const st = S.communities;
     const wanted = S.params.get('number');
-    if (wanted && S.numbers.some((n) => n.id === wanted)) S.numberId = wanted;
+    if (wanted && S.numbers.some((n) => n.id === wanted)) { S.numberId = wanted; st.allPhones = false; }
     if (!S.numbers.some((n) => n.id === S.numberId)) S.numberId = MAIN;
     el.innerHTML = `
       <div class="page-head">
@@ -638,6 +666,13 @@ views.communities = {
     $('#chat-q', el).addEventListener('input', debounce((e) => { st.q = e.target.value; this.update(el); }, 150));
     el.addEventListener('click', (e) => this.onClick(e, el));
     el.addEventListener('change', (e) => {
+      const pn = e.target.closest('input[data-pick-num]');
+      if (pn) {
+        if (pn.checked) st.selected.set(pn.value, pn.dataset.pickNum);
+        else if (st.selected.get(pn.value) === pn.dataset.pickNum) st.selected.delete(pn.value);
+        this.update(el);
+        return;
+      }
       const cb = e.target.closest('input[data-pick]');
       if (!cb) return;
       if (cb.checked) st.selected.set(cb.value, S.numberId);
@@ -649,8 +684,16 @@ views.communities = {
   update(el) {
     const st = S.communities;
     const list = $('#chat-list', el);
-    $('#comm-nums', el).innerHTML = numberTabs(S.numberId);
-    const chats = chatsOf(S.numberId);
+    $('#comm-nums', el).innerHTML = this.phoneFilter();
+    const all = isMulti() && st.allPhones;
+    const chats = all ? mergedChats() : chatsOf(S.numberId);
+    if (all && !chats.length) {
+      list.innerHTML = `<div class="card empty"><div class="icon-wrap">${icon('users', 'i-lg')}</div>
+        <h3>No groups yet</h3><p>None of your numbers shows any community or group yet. Connect them, then try Refresh.</p>
+        <a class="btn btn-primary" href="#/connect">${icon('phone')}Connect WhatsApp</a></div>`;
+      this.renderBar(el);
+      return;
+    }
     if (!chats.length) {
       const connected = numState(S.numberId).status === 'connected';
       list.innerHTML = `<div class="card empty"><div class="icon-wrap">${icon('users', 'i-lg')}</div>
@@ -665,17 +708,20 @@ views.communities = {
     const okFilter = (c) => st.filter !== 'postable' || c.canSend;
     const { tree, groups } = chatTree(chats);
     let html = '';
-    if (!S.chatsBy[S.numberId]?.live) {
-      html += `<div class="alert alert-amber" style="margin-bottom:14px">${icon('alert')}<span>WhatsApp is not connected. This is the last list we saw.</span></div>`;
+    const offline = all ? S.numbers.filter((n) => chatsOf(n.id).length && !S.chatsBy[n.id]?.live) : [];
+    if (all ? offline.length : !S.chatsBy[S.numberId]?.live) {
+      html += `<div class="alert alert-amber" style="margin-bottom:14px">${icon('alert')}<span>${all ? `${offline.map((n) => esc(numLabel(n))).join(', ')} ${offline.length > 1 ? 'are' : 'is'} not connected.` : 'WhatsApp is not connected.'} This is the last list we saw.</span></div>`;
     }
+    const row = (c) => (all ? this.rowAll(c) : this.row(c));
+    const onText = (c) => (all && c.on ? ` · on ${c.on.map((id) => esc(numLabel(id))).join(', ')}` : '');
     if (st.filter !== 'groups') {
       for (const { community, children } of tree) {
         const kids = children.filter((c) => okFilter(c) && (match(c) || match(community)));
         if (!kids.length) continue;
         html += `<section class="card group-card">
           <div class="group-head"><div class="group-icon">${icon('community')}</div>
-            <div class="meta"><h3>${esc(community.name)}</h3><span class="small muted">Community${community.size ? ` · ${community.size} members` : ''}</span></div></div>
-          ${kids.map((c) => this.row(c)).join('')}
+            <div class="meta"><h3>${esc(community.name)}</h3><span class="small muted">Community${community.size ? ` · ${community.size} members` : ''}${onText(community)}</span></div></div>
+          ${kids.map(row).join('')}
         </section>`;
       }
     }
@@ -685,7 +731,7 @@ views.communities = {
         html += `<section class="card group-card">
           <div class="group-head"><div class="group-icon plain">${icon('chat')}</div>
             <div class="meta"><h3>Other groups</h3><span class="small muted">Groups that are not part of a community</span></div></div>
-          ${gs.map((c) => this.row(c)).join('')}
+          ${gs.map(row).join('')}
         </section>`;
       }
     }
@@ -708,6 +754,38 @@ views.communities = {
       <span class="badges">${badges.join('')}</span>
     </label>`;
   },
+  /** With several numbers: All phones, or one phone, each with how many groups it is in. */
+  phoneFilter() {
+    if (!isMulti()) return '';
+    const all = S.communities.allPhones;
+    const sendable = (list) => list.filter((c) => c.type !== 'community');
+    const total = new Set(S.numbers.flatMap((n) => sendable(chatsOf(n.id)).map((c) => c.id))).size;
+    return `<div class="phone-filter"><span class="label">${icon('phone', 'i-sm')}Phone</span><div class="num-tabs" role="tablist">
+      <button type="button" class="num-tab" data-num="*" aria-selected="${all}"><span class="nl">All phones</span><small>${total}</small></button>
+      ${S.numbers.map((n) => `<button type="button" class="num-tab" data-num="${esc(n.id)}" aria-selected="${!all && n.id === S.numberId}" data-status="${esc(n.status)}">
+        <span class="dot"></span><span class="nl">${esc(numLabel(n))}</span><small>${n.label && n.me?.phone ? `${esc(fmtPhone(n.me.phone))} · ` : ''}${sendable(chatsOf(n.id)).length}</small></button>`).join('')}
+    </div></div>`;
+  },
+  /** A chat in the All phones view: tick it on the phone it should be sent from. */
+  rowAll(c) {
+    const from = S.communities.selected.get(c.id);
+    const badges = [];
+    if (c.type === 'announcement') badges.push('<span class="badge badge-outline">Admins only</span>');
+    if (c.isAdmin) badges.push(`<span class="badge badge-green">${icon('shield')}Admin</span>`);
+    if (!c.canSend) badges.push('<span class="badge badge-red">Can\'t post</span>');
+    const sub = c.type === 'announcement' ? 'Reaches everyone in the community' : c.type === 'subgroup' ? 'Group in this community' : 'Group';
+    const picks = c.on.map((id) => {
+      const x = c.per[id];
+      return `<label class="ph-pick ${x.canSend ? '' : 'disabled'}" title="${esc(x.canSend ? `Send from ${numLabel(id)}` : x.reason || 'Cannot post from this number')}">
+        <input type="checkbox" data-pick-num="${esc(id)}" value="${esc(c.id)}" ${from === id ? 'checked' : ''} ${x.canSend ? '' : 'disabled'}>${esc(numLabel(id))}</label>`;
+    }).join('');
+    return `<div class="chat-row all-row ${c.canSend ? '' : 'disabled'}">
+      ${icon(c.type === 'announcement' ? 'megaphone' : 'chat')}
+      <span class="name"><strong>${esc(chatLabel(c))}</strong><small>${sub}${c.size ? ` · ${c.size} members` : ''}</small></span>
+      <span class="row-extra"><span class="badges">${badges.join('')}</span>
+      <span class="ph-picks" aria-label="Send from">${picks}</span></span>
+    </div>`;
+  },
   renderBar(el) {
     const n = S.communities.selected.size;
     $('#select-bar', el).innerHTML = n ? `<div class="select-bar"><strong>${plural(n, 'chat')} selected</strong>
@@ -722,8 +800,9 @@ views.communities = {
   async onClick(e, el) {
     const tab = e.target.closest('[data-num]');
     if (tab) {
-      S.numberId = tab.dataset.num;
-      history.replaceState(null, '', `#/communities?number=${encodeURIComponent(S.numberId)}`);
+      S.communities.allPhones = tab.dataset.num === '*';
+      if (!S.communities.allPhones) S.numberId = tab.dataset.num;
+      history.replaceState(null, '', S.communities.allPhones ? '#/communities' : `#/communities?number=${encodeURIComponent(S.numberId)}`);
       this.update(el);
       return;
     }
@@ -738,10 +817,18 @@ views.communities = {
     if (!btn) return;
     if (btn.dataset.act === 'refresh') {
       await withBusy(btn, async () => {
-        const r = await api('POST', `/numbers/${encodeURIComponent(S.numberId)}/chats/refresh`);
-        S.chatsBy[S.numberId] = { chats: r.chats, live: true };
+        const ids = isMulti() && S.communities.allPhones
+          ? S.numbers.filter((n) => n.status === 'connected').map((n) => n.id)
+          : [S.numberId];
+        if (!ids.length) throw new Error('No number is connected. Connect WhatsApp first.');
+        let found = 0;
+        for (const id of ids) {
+          const r = await api('POST', `/numbers/${encodeURIComponent(id)}/chats/refresh`);
+          S.chatsBy[id] = { chats: r.chats, live: true };
+          found += r.chats.length;
+        }
         this.update(el);
-        toast(`Found ${plural(r.chats.length, 'chat')}.`);
+        toast(`Found ${plural(found, 'chat')}${ids.length > 1 ? ` on ${plural(ids.length, 'number')}` : ''}.`);
       });
     } else if (btn.dataset.act === 'clear') {
       S.communities.selected.clear();
@@ -785,6 +872,449 @@ function runSummary(c) {
   return `<span class="run-summary">${parts.join('')}<span class="faint small">${esc(fmtDate(c.lastRunAt))}</span></span>`;
 }
 
+// ===== Projects and rounds =====
+// A round is one flow (e.g. CRW21) with its webinar date; a project holds the rounds of one webinar series.
+const flowInfo = (name) => S.flows[name] || {};
+/** Every project: made on its own, or holding rounds. */
+const allProjects = () => [...new Set([...S.projects, ...Object.values(S.flows).map((f) => f.project).filter(Boolean)])].sort((a, b) => a.localeCompare(b));
+/** The project open on Messages, or '' when showing all of them / rounds in none. */
+const openProject = () => (S.messages.project && S.messages.project !== 'all' ? S.messages.project : '');
+/** Open a project on Messages (and the folder it is in). 'all' = every round in the open folder. */
+function showProject(p) {
+  S.messages.project = p;
+  localStorage.setItem('cs.project', p);
+  if (p && p !== 'all' && S.folders.length) showFolder(folderOf(p));
+}
+/** Folders (BCM, Hero Ladies…) hold projects (CRW…); projects hold rounds (CRW21…). */
+const folderOf = (project) => (project && S.projectFolders[project]) || '';
+const roundFolder = (flow) => folderOf(flowInfo(flow).project);
+/** The folder open on Messages: a name, '' for "Not in a folder", null for the list of folders, undefined when there are no folders. */
+function openFolder() {
+  if (!S.folders.length) return undefined;
+  const f = S.messages.folder;
+  return f === '' || S.folders.includes(f) ? f : null;
+}
+function showFolder(f) {
+  S.messages.folder = f ?? null;
+  if (f === null || f === undefined) localStorage.removeItem('cs.folder');
+  else localStorage.setItem('cs.folder', f);
+}
+/** Take in what the server says about rounds, projects and folders after a change. */
+function applyOrg(r) {
+  if (!r) return r;
+  if (r.flows) S.flows = r.flows;
+  if (r.projects) S.projects = r.projects;
+  if (r.folders) S.folders = r.folders;
+  if (r.projectFolders) S.projectFolders = r.projectFolders;
+  return r;
+}
+const folderSelect = (value) => (S.folders.length ? `<label class="field"><span>Folder</span>
+  <select name="folder"><option value="">No folder</option>${S.folders.map((f) => `<option value="${esc(f)}" ${f === value ? 'selected' : ''}>${esc(f)}</option>`).join('')}</select>
+  <span class="hint">The big group this project belongs to, e.g. Hero Ladies.</span></label>` : '');
+/** "3 days before the webinar", "Webinar day", "1 day after". */
+function relDay(webinar, date) {
+  const d = Math.round((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${webinar}T00:00:00Z`)) / 86400000);
+  if (!d) return 'Webinar day';
+  return `${plural(Math.abs(d), 'day')} ${d < 0 ? 'before' : 'after'} the webinar`;
+}
+/** "Wed 25 Nov 2026, 20:00" for a plain date (and time) in the app's timezone. */
+function fmtDay(date, time) {
+  if (!date) return '';
+  const day = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(`${date}T12:00:00Z`));
+  return time ? `${day}, ${time}` : day;
+}
+/** Newest round first: by its webinar, else by its last send date. */
+function roundKey(name, items) {
+  const f = flowInfo(name);
+  if (f.webinarDate) return `${f.webinarDate} ${f.webinarTime || ''}`;
+  const dates = items.filter((c) => c.schedule.type === 'once').map((c) => c.schedule.date).sort();
+  return dates.at(-1) || (items[0]?.createdAt || '').slice(0, 10);
+}
+/** Finished: every dated message is in the past and nothing is still switched on to send. */
+function roundOver(items) {
+  const today = todayInTz();
+  const dated = items.filter((c) => c.schedule.type === 'once');
+  return dated.length > 0 && dated.every((c) => c.schedule.date < today) && !items.some((c) => c.active && c.nextRunAt);
+}
+const projectOptions = (id) => `<datalist id="${id}">${allProjects().map((p) => `<option value="${esc(p)}">`).join('')}</datalist>`;
+
+/** Name, project and webinar date of one round. */
+function openRoundSettings(flow) {
+  const f = flowInfo(flow);
+  const m = openModal(`<form>
+    <div class="modal-head"><h2>Round settings</h2><button type="button" class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body stack">
+      <label class="field"><span>Name of this round</span><input type="text" name="name" maxlength="60" required value="${esc(flow)}"></label>
+      <label class="field"><span>Project</span><input type="text" name="project" maxlength="60" list="rs-projects" value="${esc(f.project || '')}" placeholder="e.g. CRW">${projectOptions('rs-projects')}
+        <span class="hint">Every round of the same webinar goes in one project, so you can switch between campaigns at the top of Messages.</span></label>
+      <div class="field"><span>Webinar date and time</span>
+        <div class="row-gap dt-row"><input type="date" name="webinarDate" value="${esc(f.webinarDate || '')}" aria-label="Webinar date"><input type="time" name="webinarTime" value="${esc(f.webinarTime || '')}" aria-label="Webinar time"></div>
+        <span class="hint">"Plan next round" moves every message by as many days as the webinar moves.</span></div>
+    </div>
+    <div class="modal-foot"><span class="left form-error"></span><button type="button" class="btn" data-close>Cancel</button><button class="btn btn-primary" type="submit" data-busy="Saving">Save</button></div></form>`, { size: 'modal-md' });
+  const form = $('form', m.el);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(form));
+    $('.form-error', m.el).textContent = '';
+    await withBusy($('[type="submit"]', form), async () => {
+      try {
+        const r = await api('POST', '/flows/settings', { flow, ...v });
+        S.flows = r.flows;
+        if (r.flow !== flow && S.messages.open.has(flow)) S.messages.open.set(r.flow, S.messages.open.get(flow));
+        r.campaigns.forEach(upsertCampaign);
+        refresh('schedules');
+        m.close();
+        toast('Round saved.');
+      } catch (err) { $('.form-error', m.el).textContent = err.message; }
+    });
+  });
+}
+
+/** Tick boxes for every round; the ones in `project` are ticked. */
+function roundChoices(project) {
+  const rounds = Object.keys(S.flows).sort((a, b) => b.localeCompare(a));
+  if (!rounds.length) return '<span class="muted small">No rounds yet. Import a Google Doc into the project, or put messages in a group, and they show up here.</span>';
+  return `<div class="flow-choices">${rounds.map((f) => {
+    const now = flowInfo(f).project;
+    return `<label class="check"><input type="checkbox" value="${esc(f)}" ${project && now === project ? 'checked' : ''}> ${esc(f)}${now && now !== project ? ` <span class="faint small">(now in ${esc(now)})</span>` : ''}</label>`;
+  }).join('')}</div>`;
+}
+
+/** Put the ticked rounds in `project`, and take unticked ones that were in it out. */
+async function saveRoundChoices(form, project, was = project) {
+  for (const input of $$('.flow-choices input', form)) {
+    const flow = input.value;
+    const inIt = [project, was].includes(flowInfo(flow).project);
+    if (input.checked && flowInfo(flow).project !== project) S.flows = (await api('POST', '/flows/settings', { flow, project })).flows;
+    else if (!input.checked && inIt) S.flows = (await api('POST', '/flows/settings', { flow, project: '' })).flows;
+  }
+}
+
+/** A new project: on its own, or with some rounds moved in straight away. */
+function openNewProject(folder = openFolder() || '') {
+  const m = openModal(`<form>
+    <div class="modal-head"><h2>New project</h2><button type="button" class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body stack">
+      <p class="muted">A project keeps every round of one webinar or campaign together, e.g. <b>CRW</b> holds CRW21, CRW22, CRW23.</p>
+      <label class="field"><span>Project name</span><input type="text" name="project" maxlength="60" required placeholder="e.g. CRW"></label>
+      ${folderSelect(folder)}
+      <div class="field"><span>Rounds to move in <small class="faint">(optional)</small></span>${roundChoices('')}
+        <span class="hint">You can leave this empty and fill the project later.</span></div>
+    </div>
+    <div class="modal-foot"><span class="left form-error"></span><button type="button" class="btn" data-close>Cancel</button><button class="btn btn-primary" type="submit" data-busy="Creating">Create project</button></div></form>`, { size: 'modal-md' });
+  const form = $('form', m.el);
+  $('input[name="project"]', form).focus();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const project = $('input[name="project"]', form).value.trim();
+    $('.form-error', m.el).textContent = '';
+    await withBusy($('[type="submit"]', form), async () => {
+      try {
+        applyOrg(await api('POST', '/projects', { name: project, folder: form.elements.folder?.value || '' }));
+        await saveRoundChoices(form, project);
+        showProject(project);
+        refresh('schedules');
+        m.close();
+        toast(`Project ${project} created.`);
+      } catch (err) { $('.form-error', m.el).textContent = err.message; }
+    });
+  });
+}
+
+/** Rename a project, choose its rounds, or delete it (its rounds and messages stay). */
+function openProjectSettings(project) {
+  const count = Object.values(S.flows).filter((f) => f.project === project).length;
+  const m = openModal(`<form>
+    <div class="modal-head"><h2>Project ${esc(project)}</h2><button type="button" class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body stack">
+      <label class="field"><span>Project name</span><input type="text" name="project" maxlength="60" required value="${esc(project)}"></label>
+      ${folderSelect(folderOf(project))}
+      <div class="field"><span>Rounds in this project</span>${roundChoices(project)}</div>
+    </div>
+    <div class="modal-foot"><span class="left"><button type="button" class="link-btn danger" data-del>${icon('trash', 'i-sm')} Delete project</button><span class="form-error"></span></span>
+      <button type="button" class="btn" data-close>Cancel</button><button class="btn btn-primary" type="submit" data-busy="Saving">Save</button></div></form>`, { size: 'modal-md' });
+  const form = $('form', m.el);
+  const error = (msg) => { $('.form-error', m.el).textContent = msg; };
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const to = $('input[name="project"]', form).value.trim();
+    error('');
+    await withBusy($('[type="submit"]', form), async () => {
+      try {
+        if (to !== project) applyOrg(await api('POST', '/projects/rename', { name: project, to }));
+        const folder = form.elements.folder;
+        if (folder && folder.value !== folderOf(to)) applyOrg(await api('POST', '/projects/folder', { project: to, folder: folder.value }));
+        await saveRoundChoices(form, to, project);
+        showProject(to);
+        refresh('schedules');
+        m.close();
+        toast('Project saved.');
+      } catch (err) { error(err.message); }
+    });
+  });
+  $('[data-del]', m.el).addEventListener('click', async () => {
+    const ok = await confirmDialog({
+      title: `Delete project ${project}?`,
+      body: count ? `Its ${plural(count, 'round')} and all their messages are kept. They just won't be in a project any more.` : 'It has no rounds. Nothing else changes.',
+      confirm: 'Delete project', danger: true,
+    });
+    if (!ok) return;
+    try {
+      applyOrg(await api('POST', '/projects/delete', { name: project }));
+      showProject('all');
+      refresh('schedules');
+      m.close();
+      toast(`Project ${project} deleted.`);
+    } catch (err) { error(err.message); }
+  });
+}
+
+/** Tick boxes for every project; the ones in `folder` are ticked. */
+function projectChoices(folder) {
+  const list = allProjects();
+  if (!list.length) return '<span class="muted small">No projects yet. Make one inside the folder with New project.</span>';
+  return `<div class="proj-choices">${list.map((p) => {
+    const now = folderOf(p);
+    return `<label class="check"><input type="checkbox" value="${esc(p)}" ${folder && now === folder ? 'checked' : ''}> ${esc(p)}${now && now !== folder ? ` <span class="faint small">(now in ${esc(now)})</span>` : ''}</label>`;
+  }).join('')}</div>`;
+}
+
+/** Put the ticked projects in `folder`, and take unticked ones that were in it out. */
+async function saveProjectChoices(form, folder, was = folder) {
+  for (const input of $$('.proj-choices input', form)) {
+    const now = folderOf(input.value);
+    if (input.checked && now !== folder) applyOrg(await api('POST', '/projects/folder', { project: input.value, folder }));
+    else if (!input.checked && now && [folder, was].includes(now)) applyOrg(await api('POST', '/projects/folder', { project: input.value, folder: '' }));
+  }
+}
+
+/** A new folder (e.g. Hero Ladies), on its own or with projects moved in. */
+function openNewFolder() {
+  const m = openModal(`<form>
+    <div class="modal-head"><h2>New folder</h2><button type="button" class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body stack">
+      <p class="muted">A folder is a big group, e.g. <b>BCM</b> or <b>Hero Ladies</b>. Its projects only show when you open it.</p>
+      <label class="field"><span>Folder name</span><input type="text" name="folder" maxlength="60" required placeholder="e.g. Hero Ladies"></label>
+      <div class="field"><span>Projects to move in <small class="faint">(optional)</small></span>${projectChoices('')}</div>
+    </div>
+    <div class="modal-foot"><span class="left form-error"></span><button type="button" class="btn" data-close>Cancel</button><button class="btn btn-primary" type="submit" data-busy="Creating">Create folder</button></div></form>`, { size: 'modal-md' });
+  const form = $('form', m.el);
+  $('input[name="folder"]', form).focus();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('input[name="folder"]', form).value.trim();
+    const projects = $$('.proj-choices input', form).filter((x) => x.checked).map((x) => x.value);
+    $('.form-error', m.el).textContent = '';
+    await withBusy($('[type="submit"]', form), async () => {
+      try {
+        applyOrg(await api('POST', '/folders', { name, projects }));
+        showProject('all');
+        showFolder(name);
+        refresh('schedules');
+        m.close();
+        toast(`Folder ${name} created.`);
+      } catch (err) { $('.form-error', m.el).textContent = err.message; }
+    });
+  });
+}
+
+/** Rename a folder, choose its projects, or delete it (its projects stay). */
+function openFolderSettings(folder) {
+  const count = allProjects().filter((p) => folderOf(p) === folder).length;
+  const m = openModal(`<form>
+    <div class="modal-head"><h2>Folder ${esc(folder)}</h2><button type="button" class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body stack">
+      <label class="field"><span>Folder name</span><input type="text" name="folder" maxlength="60" required value="${esc(folder)}"></label>
+      <div class="field"><span>Projects in this folder</span>${projectChoices(folder)}</div>
+    </div>
+    <div class="modal-foot"><span class="left"><button type="button" class="link-btn danger" data-del>${icon('trash', 'i-sm')} Delete folder</button><span class="form-error"></span></span>
+      <button type="button" class="btn" data-close>Cancel</button><button class="btn btn-primary" type="submit" data-busy="Saving">Save</button></div></form>`, { size: 'modal-md' });
+  const form = $('form', m.el);
+  const error = (msg) => { $('.form-error', m.el).textContent = msg; };
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const to = $('input[name="folder"]', form).value.trim();
+    error('');
+    await withBusy($('[type="submit"]', form), async () => {
+      try {
+        if (to !== folder) applyOrg(await api('POST', '/folders/rename', { name: folder, to }));
+        await saveProjectChoices(form, to, folder);
+        if (S.messages.folder === folder) showFolder(to);
+        refresh('schedules');
+        m.close();
+        toast('Folder saved.');
+      } catch (err) { error(err.message); }
+    });
+  });
+  $('[data-del]', m.el).addEventListener('click', async () => {
+    const ok = await confirmDialog({
+      title: `Delete folder ${folder}?`,
+      body: count ? `Its ${plural(count, 'project')}, their rounds and all messages are kept. They just won't be in a folder any more.` : 'It is empty. Nothing else changes.',
+      confirm: 'Delete folder', danger: true,
+    });
+    if (!ok) return;
+    try {
+      applyOrg(await api('POST', '/folders/delete', { name: folder }));
+      showProject('all');
+      showFolder(null);
+      refresh('schedules');
+      m.close();
+      toast(`Folder ${folder} deleted.`);
+    } catch (err) { error(err.message); }
+  });
+}
+
+/**
+ * Copy a round for the next webinar. The server works out the moved dates (dry run), this
+ * shows them; any date or time can still be changed by hand before the round is created.
+ */
+function openNextRound(from) {
+  const st = { name: '', project: '', fromDate: '', fromTime: '', date: '', time: '', targets: [], changes: {}, rows: [], days: null };
+  const m = openModal(`
+    <div class="modal-head"><h2>Plan the next round of ${esc(from)}</h2><button class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon('x')}</button></div>
+    <div class="modal-body stack" id="nr-body"><p class="muted row-gap"><span class="spinner"></span>Reading ${esc(from)}…</p></div>
+    <div class="modal-foot"><span class="left form-error" id="nr-error"></span><button class="btn" data-close>Cancel</button>
+      <button class="btn btn-primary" id="nr-create" data-busy="Creating" disabled>${icon('check', 'i-sm')}Create round</button></div>`, { size: 'modal-lg', backdropClose: false });
+  const el = m.el;
+  const body = $('#nr-body', el);
+  const err = (msg = '') => { $('#nr-error', el).textContent = msg; };
+  const ask = (dryRun) => api('POST', '/flows/next-round', {
+    from, dryRun,
+    fromWebinarDate: st.fromDate, fromWebinarTime: st.fromTime, webinarDate: st.date, webinarTime: st.time,
+    name: st.name, project: st.project, changes: st.changes, targets: dryRun ? undefined : st.targets,
+  });
+
+  const renderTargets = () => {
+    const nums = [...new Set(st.targets.map(numberOf))];
+    $('#nr-targets', el).innerHTML = st.targets.length
+      ? `<span>${icon('phone', 'i-sm')} From <b>${nums.map((id) => esc(numLabel(id))).join(', ')}</b> to ${esc(st.targets.map(targetName).slice(0, 3).join(', '))}${st.targets.length > 3 ? ` +${st.targets.length - 3} more` : ''}</span>`
+      : '<span class="muted">Not chosen yet. You can also do this later with <b>Choose groups</b>.</span>';
+  };
+  const renderRows = () => {
+    const now = nowInTz();
+    const past = st.rows.filter((r) => r.newDate && `${r.newDate} ${r.newTime}` <= now).length;
+    $('#nr-days', el).innerHTML = st.days === null ? 'Pick the date: every message moves by the same number of days and keeps its time.'
+      : st.days === 0 ? 'Same day as before: nothing moves.'
+        : `Every message moves <b>${plural(Math.abs(st.days), 'day')} ${st.days > 0 ? 'later' : 'earlier'}</b> and keeps its time.`;
+    $('#nr-list', el).innerHTML = st.rows.map((r) => {
+      const isPast = r.newDate && `${r.newDate} ${r.newTime}` <= now;
+      let when;
+      if (r.type === 'once') {
+        when = r.newDate
+          ? `<span class="faint small">was ${esc(fmtDay(r.date, r.time))}</span>
+             <span class="row-gap"><input type="date" data-row="${esc(r.id)}" data-f="date" value="${esc(r.newDate)}" aria-label="New date"><input type="time" data-row="${esc(r.id)}" data-f="time" value="${esc(r.newTime)}" aria-label="New time"></span>`
+          : `<span>${esc(fmtDay(r.date, r.time))}</span>`;
+      } else when = `<span class="faint">${r.type === 'manual' ? 'Send now only (stays that way)' : 'Repeats (unchanged)'}</span>`;
+      const flags = [
+        isPast ? `<span class="badge badge-red">${icon('alert')}Time has passed</span>` : '',
+        r.unsure?.length ? `<span class="badge badge-amber" title="${esc(r.unsure.join(', '))}">${icon('alert')}Check the text</span>` : '',
+        r.textChanges?.length ? `<span class="badge badge-blue">${icon('check')}Text dates moved</span>` : '',
+        r.pendingMedia ? `<span class="badge badge-amber">${icon('clip')}Waiting for file</span>` : r.hasMedia ? `<span class="badge">${icon('clip')}File</span>` : '',
+      ].join('');
+      const notes = [
+        ...(r.textChanges || []).map((x) => `${esc(x.from)} → <b>${esc(x.to)}</b>`),
+        ...(r.unsure?.length ? [`Not moved, check by hand: <b>${r.unsure.map(esc).join(', ')}</b>`] : []),
+      ];
+      return `<div class="nr-row ${isPast ? 'past' : ''}">
+        <div class="nr-name"><b>${esc(r.newName || r.name)}</b>${r.newName && r.newName !== r.name ? `<small class="faint">was ${esc(r.name)}</small>` : ''}</div>
+        <div class="nr-when">${when}</div>
+        <div class="nr-flags">${flags}</div>
+        ${notes.length ? `<div class="nr-moves">${notes.join('<br>')}</div>` : ''}
+      </div>`;
+    }).join('');
+    const btn = $('#nr-create', el);
+    btn.disabled = st.days === null;
+    btn.innerHTML = `${icon('check', 'i-sm')}Create ${esc(st.name || 'round')} (switched off)`;
+    err(past ? `${plural(past, 'message')} would already be in the past. Move ${past === 1 ? 'it' : 'them'} or pick a later webinar.` : '');
+  };
+  const preview = debounce(async () => {
+    try {
+      const r = await ask(true);
+      st.rows = r.rows;
+      st.days = r.days;
+      renderRows();
+    } catch (e) { err(e.message); }
+  }, 250);
+
+  (async () => {
+    let r;
+    try { r = await ask(true); } catch (e) { body.innerHTML = `<div class="alert alert-red">${icon('alert')}<span>${esc(e.message)}</span></div>`; return; }
+    Object.assign(st, { name: r.suggest.name, project: r.suggest.project, fromDate: r.fromWebinar.date || '', fromTime: r.fromWebinar.time || '', time: r.fromWebinar.time || '', rows: r.rows, days: r.days });
+    const fromTargets = S.campaigns.find((c) => c.flow === from && c.targets.length)?.targets || [];
+    body.innerHTML = `
+      <div class="nr-webinars">
+        <div class="nr-box"><h3>${esc(from)} webinar</h3>
+          <div class="row-gap"><input type="date" data-nr="fromDate" value="${esc(st.fromDate)}" aria-label="Webinar date of ${esc(from)}"><input type="time" data-nr="fromTime" value="${esc(st.fromTime)}" aria-label="Webinar time of ${esc(from)}"></div>
+          <span class="hint">${r.guessed ? 'Taken from the LIVE message. Change it if that is wrong.' : st.fromDate ? 'From this round’s settings.' : 'When was this webinar? Needed to know how far to move each message.'}</span></div>
+        <div class="nr-arrow">${icon('arrow')}</div>
+        <div class="nr-box nr-next"><h3>Next webinar</h3>
+          <div class="row-gap"><input type="date" data-nr="date" aria-label="Next webinar date"><input type="time" data-nr="time" value="${esc(st.time)}" aria-label="Next webinar time"></div>
+          <span class="hint" id="nr-days"></span></div>
+      </div>
+      <div class="nr-two">
+        <label class="field"><span>Name of the new round</span><input type="text" data-nr="name" maxlength="60" value="${esc(st.name)}"></label>
+        <label class="field"><span>Project</span><input type="text" data-nr="project" maxlength="60" list="nr-projects" value="${esc(st.project)}">${projectOptions('nr-projects')}
+          <span class="hint">${esc(from)} goes in this project too, if it has none yet.</span></label>
+      </div>
+      <div class="field"><span>Send from and to</span>
+        <div class="imp-targets"><span id="nr-targets"></span>
+          <span class="row-gap">${fromTargets.length ? `<button type="button" class="btn btn-sm btn-ghost" data-nr-act="same">Same as ${esc(from)}</button>` : ''}
+          <button type="button" class="btn btn-sm" data-nr-act="pick">${icon('users', 'i-sm')}${isMulti() ? 'Choose number & groups' : 'Choose groups'}</button></span></div>
+        <span class="hint">Each round usually has its own WhatsApp group: create it first, then pick it here.</span></div>
+      <div class="field"><span>Messages, in send order (${st.rows.length})</span><div class="nr-list" id="nr-list"></div></div>`;
+    renderTargets();
+    renderRows();
+    $('[data-nr="date"]', el).focus();
+
+    body.addEventListener('input', (e) => {
+      const k = e.target.dataset.nr;
+      if (!k) return;
+      st[k] = e.target.value.trim();
+      if (k === 'name') { renderRows(); return; }
+      if (k === 'project') return;
+      if (k === 'date' || k === 'fromDate') st.changes = {}; // hand-made changes were relative to the old move
+      preview();
+    });
+    body.addEventListener('change', (e) => {
+      const id = e.target.dataset.row;
+      if (!id) return;
+      const inputs = $$(`[data-row="${CSS.escape(id)}"]`, body);
+      st.changes[id] = Object.fromEntries(inputs.map((i) => [i.dataset.f, i.value]));
+      preview();
+    });
+    body.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-nr-act]');
+      if (!b) return;
+      if (b.dataset.nrAct === 'same') { st.targets = structuredClone(fromTargets); renderTargets(); return; }
+      openGroupPicker({
+        title: `${isMulti() ? 'Number & groups' : 'Groups'} for ${st.name || 'the new round'}`,
+        note: `Every message of <b>${esc(st.name || 'the new round')}</b> goes to the groups you tick${isMulti() ? ', each sent from the number it is ticked on' : ''}.`,
+        selected: st.targets,
+        onSave: async (targets) => { st.targets = targets; renderTargets(); },
+      });
+    });
+  })();
+
+  $('#nr-create', el).addEventListener('click', async (e) => {
+    err();
+    if (!st.date) { err('Pick the date of the next webinar.'); return; }
+    await withBusy(e.currentTarget, async () => {
+      try {
+        const r = await ask(false);
+        S.flows = r.flows;
+        r.campaigns.forEach((c) => { if (!S.campaigns.some((x) => x.id === c.id)) S.campaigns.unshift(c); });
+        showProject(r.flows[r.flow]?.project ?? 'all');
+        S.messages.open.set(r.flow, true);
+        m.close();
+        refresh('schedules');
+        const checks = r.campaigns.filter((c) => c.review).length;
+        toast(`${r.flow} is ready with ${plural(r.campaigns.length, 'message')}, switched off.${checks ? ` ${plural(checks, 'message')} to check.` : ''} Turn on all when it looks right.`);
+      } catch (x) { err(x.message); }
+    });
+  });
+}
+
 views.schedules = {
   mount(el) {
     el.innerHTML = `
@@ -821,7 +1351,7 @@ views.schedules = {
     const ids = new Set(S.campaigns.map((c) => c.id));
     for (const id of S.messages.selected) if (!ids.has(id)) S.messages.selected.delete(id);
     this.renderBar(el);
-    if (!S.campaigns.length) {
+    if (!S.campaigns.length && !allProjects().length && !S.folders.length) {
       list.innerHTML = `<div class="card empty"><div class="icon-wrap">${icon('calendar', 'i-lg')}</div>
         <h3>No messages yet</h3>
         <p>Write a message, pick the communities, choose when it goes out. From then on it sends by itself.</p>
@@ -834,39 +1364,187 @@ views.schedules = {
       if (c.flow) (flows.get(c.flow) || flows.set(c.flow, []).get(c.flow)).push(c);
       else loose.push(c);
     }
-    let html = '';
-    for (const [flow, items] of flows) {
-      items.sort((a, b) => sendKey(a).localeCompare(sendKey(b)));
-      const groupSets = new Set(items.map((c) => c.targets.map((t) => `${numberOf(t)}|${t.id}`).sort().join(',')));
-      const first = items.find((c) => c.targets.length);
-      const groupsText = !first ? '<b class="warn-text">No groups chosen yet</b>'
-        : groupSets.size > 1 ? 'Different groups per message'
-          : targetsSummary(first.targets);
-      const on = items.filter((c) => c.active && c.nextRunAt).length;
-      const scheduled = items.filter((c) => c.schedule.type !== 'manual').length;
-      const getting = items.filter((c) => c.pendingMedia && ['waiting', 'downloading'].includes(c.mediaStatus)).length;
-      const needFiles = items.filter((c) => c.pendingMedia && !['waiting', 'downloading'].includes(c.mediaStatus)).length;
-      const allSel = items.every((c) => S.messages.selected.has(c.id));
-      html += `<section class="flow">
-        <div class="flow-head">
-          <label class="flow-check" title="Select every message in ${esc(flow)}"><input type="checkbox" data-sel-flow="${esc(flow)}" ${allSel ? 'checked' : ''} aria-label="Select all in ${esc(flow)}"></label>
-          <div class="grow"><h2>${icon('layers')}${esc(flow)} <button class="btn btn-ghost btn-icon btn-sm" data-act="flow-rename" data-flow="${esc(flow)}" title="Rename group" aria-label="Rename group">${icon('edit', 'i-sm')}</button></h2>
-            <p class="muted small">${plural(items.length, 'message')} · ${on}/${scheduled} scheduled messages switched on · ${groupsText}</p>
-            ${getting ? `<p class="small flow-progress"><span class="spinner"></span>Getting ${plural(getting, 'file')} from the doc…</p>` : ''}</div>
-          <div class="actions">
-            ${needFiles ? `<button class="btn btn-sm" data-act="flow-files" data-flow="${esc(flow)}" data-busy="Uploading" title="Pick the files on your computer; each goes to the message waiting for a file with that name">${icon('upload', 'i-sm')}Upload files (${needFiles} waiting)</button>` : ''}
-            <button class="btn btn-sm" data-act="flow-groups" data-flow="${esc(flow)}">${icon('users', 'i-sm')}Choose groups for all</button>
-            ${on ? `<button class="btn btn-sm" data-act="flow-off" data-flow="${esc(flow)}" data-busy="Turning off">Turn off all</button>` : ''}
-            <button class="btn btn-sm btn-primary" data-act="flow-on" data-flow="${esc(flow)}" data-busy="Turning on">${icon('check', 'i-sm')}Turn on all</button>
-          </div>
-        </div>
-        <div class="campaign-grid">${items.map((c) => this.card(c)).join('')}</div>
-      </section>`;
+    // Folders first (BCM, Hero Ladies…); a folder's projects only show once it is open.
+    let folder = openFolder();
+    const outsideAny = allProjects().some((p) => !folderOf(p)) || [...flows.keys()].some((f) => !roundFolder(f)) || loose.length > 0;
+    if (folder === '' && !outsideAny) { showFolder(null); folder = null; }
+    if (folder === null) {
+      list.innerHTML = this.folderHome(flows, loose, outsideAny);
+      return;
     }
-    if (loose.length) {
-      html += `${flows.size ? '<h2 class="flow-other">Other messages</h2>' : ''}<div class="campaign-grid">${loose.map((c) => this.card(c)).join('')}</div>`;
+    const here = (f) => folder === undefined || roundFolder(f) === folder;
+    const projects = allProjects().filter((p) => folder === undefined || folderOf(p) === folder);
+    const looseHere = folder === undefined || folder === '' ? loose : [];
+    // project tabs: All / each project / rounds that are in none
+    let proj = S.messages.project;
+    if (proj !== 'all' && proj !== '' && !projects.includes(proj)) proj = S.messages.project = 'all';
+    const inProject = (f) => (flowInfo(f).project || '') === proj;
+    const outside = [...flows.keys()].filter((f) => here(f) && !flowInfo(f).project).length;
+    if (proj === '' && !outside && !looseHere.length) proj = S.messages.project = 'all';
+    const chip = (value, label, n) => `<button class="chip" data-act="proj" data-proj="${esc(value)}" aria-pressed="${proj === value}">${label}${n !== undefined ? ` <span class="n">${n}</span>` : ''}</button>`;
+    const view = S.messages.view;
+    let html = folder === undefined ? '' : `<div class="folder-bar">
+      <button class="btn btn-ghost btn-sm" data-act="folder-home">${icon('back', 'i-sm')}All folders</button>
+      <h2>${icon('folder')}${esc(folder || 'Not in a folder')}</h2>
+      ${folder ? `<button class="btn btn-ghost btn-sm" data-act="folder-edit" title="Rename, choose its projects, or delete">${icon('edit', 'i-sm')}Edit folder</button>` : ''}
+    </div>`;
+    html += `<div class="proj-bar">
+      <span class="label">Projects</span>
+      <div class="chips">${chip('all', 'All')}
+        ${projects.map((p) => chip(p, `${icon('box', 'i-sm')}${esc(p)}`, [...flows.keys()].filter((f) => flowInfo(f).project === p).length)).join('')}
+        ${projects.length && (outside || looseHere.length) ? chip('', 'Not in a project') : ''}
+        <button class="chip chip-add" data-act="proj-new">${icon('plus', 'i-sm')}New project</button></div>
+      ${openProject() ? `<button class="btn btn-ghost btn-sm" data-act="proj-edit" title="Rename, move to another folder, choose its rounds, or delete">${icon('edit', 'i-sm')}Edit project</button>` : ''}
+      ${folder === undefined ? `<button class="btn btn-ghost btn-sm" data-act="folder-new" title="Big groups (e.g. BCM, Hero Ladies) that hold projects">${icon('folder', 'i-sm')}New folder</button>` : ''}
+      <div class="seg view-seg" role="group" aria-label="Layout">
+        <button type="button" data-act="view" data-view="cards" aria-pressed="${view === 'cards'}" title="Big cards with a preview of each message">${icon('grid', 'i-sm')}Cards</button>
+        <button type="button" data-act="view" data-view="list" aria-pressed="${view === 'list'}" title="One line per message, by day">${icon('list', 'i-sm')}List</button>
+      </div>
+    </div>`;
+    const shown = [...flows.entries()]
+      .filter(([f]) => here(f) && (proj === 'all' || inProject(f)))
+      .sort(([a, ai], [b, bi]) => roundKey(b, bi).localeCompare(roundKey(a, ai)));
+    for (const [flow, items] of shown) html += this.round(flow, items, proj);
+    if (folder && !projects.length) {
+      html += `<div class="card empty"><div class="icon-wrap">${icon('folder', 'i-lg')}</div>
+        <h3>${esc(folder)} is empty</h3>
+        <p>Add a project to it, e.g. <b>CRW</b>. Each project holds the rounds of one webinar.</p>
+        <div class="row-gap empty-actions">
+          <button class="btn btn-primary" data-act="proj-new">${icon('plus')}New project</button>
+          ${allProjects().length ? `<button class="btn" data-act="folder-edit">${icon('box')}Move a project here</button>` : ''}
+        </div></div>`;
+    } else if (openProject() && !shown.length) {
+      html += `<div class="card empty"><div class="icon-wrap">${icon('box', 'i-lg')}</div>
+        <h3>${esc(proj)} has no rounds yet</h3>
+        <p>Import the campaign's Google Doc into this project, move in a round you already have, or write messages and use <b>Put in a group</b> while this project is open.</p>
+        <div class="row-gap empty-actions">
+          <button class="btn btn-primary" data-act="proj-import">${icon('doc')}Import from Google Docs</button>
+          ${flows.size ? `<button class="btn" data-act="proj-edit">${icon('layers')}Move a round here</button>` : ''}
+          <button class="btn" data-act="new">${icon('plus')}New message</button>
+        </div></div>`;
+    } else if (!shown.length && !looseHere.length) {
+      html += `<div class="card empty"><h3>No rounds yet</h3><p>Open a project above and import its Google Doc, or plan a round from an earlier one.</p></div>`;
+    }
+    if (looseHere.length && (proj === 'all' || proj === '')) {
+      html += `${shown.length ? '<h2 class="flow-other">Other messages</h2>' : ''}${this.items(looseHere)}`;
     }
     list.innerHTML = html;
+  },
+  /** The list of folders: what each holds and when it next sends. */
+  folderHome(flows, loose, outsideAny) {
+    const tile = (value, name) => {
+      const projects = allProjects().filter((p) => folderOf(p) === value);
+      const rounds = [...flows.keys()].filter((f) => roundFolder(f) === value);
+      const msgs = rounds.flatMap((f) => flows.get(f)).concat(value === '' ? loose : []);
+      const next = msgs.filter((c) => c.active && c.nextRunAt).map((c) => c.nextRunAt).sort()[0];
+      const counts = [plural(projects.length, 'project'), plural(rounds.length, 'round')];
+      if (value === '' && loose.length) counts.push(plural(loose.length, 'other message'));
+      return `<button type="button" class="folder-tile ${value ? '' : 'outside'}" data-act="folder" data-folder="${esc(value)}">
+        <span class="ft-icon">${icon('folder')}</span>
+        <span class="ft-body"><b class="ft-name">${esc(name)}</b>
+          <span class="ft-meta">${counts.join(' · ')}</span>
+          ${projects.length ? `<span class="ft-projects">${icon('box', 'i-sm')}${projects.slice(0, 4).map(esc).join(', ')}${projects.length > 4 ? ` +${projects.length - 4}` : ''}</span>` : ''}
+          <span class="ft-next ${next ? 'on' : ''}">${next ? `${icon('clock', 'i-sm')}Next send ${esc(fmtDate(next))}` : 'Nothing switched on'}</span></span>
+        <span class="ft-go">${icon('chevron')}</span>
+      </button>`;
+    };
+    return `<div class="folder-head"><span class="label">Folders</span>
+        <button class="chip chip-add" data-act="folder-new">${icon('plus', 'i-sm')}New folder</button></div>
+      <div class="folder-grid">${S.folders.map((f) => tile(f, f)).join('')}${outsideAny ? tile('', 'Not in a folder') : ''}</div>`;
+  },
+  /** The messages of a round (or the loose ones) as cards or as a list by day. */
+  items(list, f = {}) {
+    if (S.messages.view !== 'list') return `<div class="campaign-grid">${list.map((c) => this.card(c)).join('')}</div>`;
+    let day = null;
+    let html = '<div class="msg-list">';
+    for (const c of [...list].sort((a, b) => sendKey(a).localeCompare(sendKey(b)))) {
+      const s = c.schedule;
+      const key = s.type === 'once' ? s.date : s.type === 'manual' ? 'manual' : 'repeat';
+      if (key !== day) {
+        day = key;
+        const label = key === 'manual' ? 'Send now only' : key === 'repeat' ? 'Repeating'
+          : `${esc(fmtDay(key))}${f.webinarDate ? ` <span class="rel ${key === f.webinarDate ? 'webinar' : ''}">${esc(relDay(f.webinarDate, key))}</span>` : ''}`;
+        html += `<div class="ml-day">${label}</div>`;
+      }
+      html += this.line(c);
+    }
+    return `${html}</div>`;
+  },
+  /** One message on one line: time, name, first line of text, state, actions. */
+  line(c) {
+    const st = campaignState(c);
+    const s = c.schedule;
+    const repeat = isRepeat(s.type);
+    const text = String(c.message.text || '').replace(/[*_~`]/g, '').split('\n').map((l) => l.trim()).find(Boolean) || c.media?.fileName || '';
+    const selected = S.messages.selected.has(c.id);
+    const reviewTip = c.review ? [
+      `Copied from ${c.review.from}.`,
+      ...(c.review.changes || []).map((x) => `${x.from} → ${x.to}`),
+      ...(c.review.unsure?.length ? [`Check by hand: ${c.review.unsure.join(', ')}`] : []),
+    ].join('\n') : '';
+    const kind = c.media?.kind === 'video' ? 'video' : c.media?.kind === 'image' ? 'image' : 'file';
+    return `<div class="ml-row ${selected ? 'is-selected' : ''}">
+      <input type="checkbox" class="c-sel" data-sel-c="${esc(c.id)}" ${selected ? 'checked' : ''} aria-label="Select ${esc(c.name)}">
+      <span class="ml-time">${s.type === 'once' ? esc(s.times[0]) : repeat ? icon('refresh', 'i-sm') : '–'}</span>
+      <div class="ml-main">
+        <button class="link-btn ml-name" data-act="edit" data-id="${esc(c.id)}" title="Edit">${esc(c.name)}</button>
+        <span class="ml-text">${c.media ? `<span class="ml-ico" title="${esc(c.media.fileName)}">${icon(kind, 'i-sm')}</span>` : ''}${repeat ? `<b>${esc(c.summary)}</b> · ` : ''}${esc(text)}</span>
+      </div>
+      <div class="ml-flags">
+        ${c.pendingMedia ? `<span class="badge badge-amber" title="${esc(c.pendingMedia)}">Needs file</span>` : ''}
+        ${c.review ? `<span class="badge ${c.review.unsure?.length ? 'badge-amber' : 'badge-blue'}" title="${esc(reviewTip)}">Dates to check</span><button class="link-btn small" data-act="reviewed" data-id="${esc(c.id)}" data-busy="">Looks right</button>` : ''}
+        <span class="badge ${st.cls}">${st.label}</span>
+        ${repeat ? `<label class="switch switch-sm" title="Turn repeat ${c.active ? 'off' : 'on'}"><input type="checkbox" data-toggle="${esc(c.id)}" ${c.active ? 'checked' : ''}><span class="track"></span></label>` : ''}
+      </div>
+      <div class="ml-actions">
+        <button class="btn btn-sm btn-ghost btn-icon" data-act="run" data-id="${esc(c.id)}" data-busy="" title="${c.lastRunAt ? 'Send again' : 'Send now'}" aria-label="${c.lastRunAt ? 'Send again' : 'Send now'}">${icon('send', 'i-sm')}</button>
+        <button class="btn btn-sm btn-ghost btn-icon" data-act="dup" data-id="${esc(c.id)}" title="Duplicate" aria-label="Duplicate">${icon('copy', 'i-sm')}</button>
+        <button class="btn btn-sm btn-ghost btn-icon" data-act="del" data-id="${esc(c.id)}" title="Delete" aria-label="Delete">${icon('trash', 'i-sm')}</button>
+      </div>
+    </div>`;
+  },
+  /** One round of a campaign: its webinar, who it goes to, and its messages in send order. */
+  round(flow, items, proj) {
+    items.sort((a, b) => sendKey(a).localeCompare(sendKey(b)));
+    const f = flowInfo(flow);
+    const groupSets = new Set(items.map((c) => c.targets.map((t) => `${numberOf(t)}|${t.id}`).sort().join(',')));
+    const first = items.find((c) => c.targets.length);
+    const fromNums = [...new Set(items.flatMap((c) => c.targets.map(numberOf)))];
+    const groupsText = !first ? '<b class="warn-text">No groups chosen yet</b>'
+      : `${icon('phone', 'i-sm')}<span>From <b>${fromNums.map((id) => esc(numLabel(id))).join(', ')}</b> · ${groupSets.size > 1 ? 'different groups per message' : `to ${esc(first.targets.map(targetName).slice(0, 2).join(', '))}${first.targets.length > 2 ? ` +${first.targets.length - 2} more` : ''}`}</span>`;
+    const on = items.filter((c) => c.active && c.nextRunAt).length;
+    const scheduled = items.filter((c) => c.schedule.type !== 'manual').length;
+    const getting = items.filter((c) => c.pendingMedia && ['waiting', 'downloading'].includes(c.mediaStatus)).length;
+    const needFiles = items.filter((c) => c.pendingMedia && !['waiting', 'downloading'].includes(c.mediaStatus)).length;
+    const toCheck = items.filter((c) => c.review).length;
+    const allSel = items.every((c) => S.messages.selected.has(c.id));
+    const over = roundOver(items);
+    const open = S.messages.open.has(flow) ? S.messages.open.get(flow) : !over;
+    const a = `data-flow="${esc(flow)}"`;
+    return `<section class="flow ${open ? '' : 'folded'}">
+      <div class="flow-head">
+        <label class="flow-check" title="Select every message in ${esc(flow)}"><input type="checkbox" data-sel-flow="${esc(flow)}" ${allSel ? 'checked' : ''} aria-label="Select all in ${esc(flow)}"></label>
+        <div class="grow"><h2>${icon('layers')}${esc(flow)}
+            ${proj === 'all' && f.project ? `<span class="badge badge-outline">${icon('box')}${esc(f.project)}</span>` : ''}
+            ${over ? '<span class="badge">Finished</span>' : ''}
+            <button class="btn btn-ghost btn-icon btn-sm" data-act="flow-settings" ${a} title="Name, project and webinar date" aria-label="Round settings">${icon('edit', 'i-sm')}</button></h2>
+          <p class="round-meta">${icon('calendar', 'i-sm')}${f.webinarDate
+            ? `Webinar <b>${esc(fmtDay(f.webinarDate, f.webinarTime))}</b>`
+            : `<button class="link-btn" data-act="flow-settings" ${a}>Set the webinar date</button>`}</p>
+          <p class="round-meta small">${groupsText}</p>
+          <p class="muted small">${plural(items.length, 'message')} · ${on}/${scheduled} scheduled messages switched on${toCheck ? ` · <b class="warn-text">${plural(toCheck, 'message')} with dates to check</b>` : ''}
+            · <button class="link-btn" data-act="flow-fold" ${a}>${open ? 'Hide messages' : `Show ${plural(items.length, 'message')}`}</button></p>
+          ${getting ? `<p class="small flow-progress"><span class="spinner"></span>Getting ${plural(getting, 'file')} from the doc…</p>` : ''}</div>
+        <div class="actions">
+          ${needFiles ? `<button class="btn btn-sm" data-act="flow-files" ${a} data-busy="Uploading" title="Pick the files on your computer; each goes to the message waiting for a file with that name">${icon('upload', 'i-sm')}Upload files (${needFiles} waiting)</button>` : ''}
+          <button class="btn btn-sm ${over ? 'btn-primary' : ''}" data-act="flow-next" ${a} title="Copy this sequence for the next webinar">${icon('copy', 'i-sm')}Plan next round</button>
+          <button class="btn btn-sm" data-act="flow-groups" ${a}>${icon('users', 'i-sm')}${isMulti() ? 'Number & groups' : 'Choose groups'}</button>
+          ${on ? `<button class="btn btn-sm" data-act="flow-off" ${a} data-busy="Turning off">Turn off all</button>` : ''}
+          ${over ? '' : `<button class="btn btn-sm btn-primary" data-act="flow-on" ${a} data-busy="Turning on">${icon('check', 'i-sm')}Turn on all</button>`}
+        </div>
+      </div>
+      ${open ? this.items(items, f) : ''}
+    </section>`;
   },
   renderBar(el) {
     const sel = S.campaigns.filter((c) => S.messages.selected.has(c.id));
@@ -950,6 +1628,14 @@ views.schedules = {
     } else if (c.pendingMedia) {
       mediaNote = `<div class="alert alert-amber">${icon('alert')}<span>Needs <b>${esc(c.pendingMedia)}</b>. Attach it with Edit${c.flow ? ', or use Upload files above' : ''}.</span></div>`;
     }
+    // copied from the last round: show which dates in the text moved, and what to check by hand
+    if (c.review) {
+      const moved = (c.review.changes || []).map((x) => `${esc(x.from)} → <b>${esc(x.to)}</b>`).join(', ');
+      const unsure = (c.review.unsure || []).map(esc).join(', ');
+      mediaNote += `<div class="alert ${unsure ? 'alert-amber' : 'alert-blue'}">${icon(unsure ? 'alert' : 'calendar')}<span>Copied from ${esc(c.review.from)}.
+        ${moved ? `Dates in the text moved: ${moved}.` : ''} ${unsure ? `Check by hand: <b>${unsure}</b>.` : ''}
+        <span class="alert-actions"><button class="link-btn" data-act="reviewed" data-id="${esc(c.id)}" data-busy="">Looks right</button><button class="link-btn" data-act="edit" data-id="${esc(c.id)}">Edit</button></span></span></div>`;
+    }
     const selected = S.messages.selected.has(c.id);
     return `<article class="card campaign ${c.active || c.schedule.type === 'manual' ? '' : 'paused'} ${selected ? 'is-selected' : ''}">
       <div class="c-head"><input type="checkbox" class="c-sel" data-sel-c="${esc(c.id)}" ${selected ? 'checked' : ''} aria-label="Select ${esc(c.name)}"><h3>${esc(c.name)}</h3><span class="badge ${st.cls}">${st.label}</span>${toggle}</div>
@@ -994,8 +1680,9 @@ views.schedules = {
       const name = await this.pickFlow(sel.find((x) => x.flow)?.flow || '');
       if (!name) return;
       try {
-        const r = await api('POST', '/campaigns/group', { ids: sel.map((x) => x.id), flow: name });
+        const r = await api('POST', '/campaigns/group', { ids: sel.map((x) => x.id), flow: name, project: openProject() || undefined, folder: openFolder() || undefined });
         r.campaigns.forEach(upsertCampaign);
+        applyOrg(r);
         S.messages.selected.clear();
         this.update(el);
         toast(`${plural(r.campaigns.length, 'message')} now in ${name}.`);
@@ -1041,13 +1728,46 @@ views.schedules = {
       } catch (err) { toast(err.message, 'error'); }
       return;
     }
-    if (act === 'flow-rename') {
-      const name = await promptDialog({ title: 'Rename group', label: 'Name', value: flow });
-      if (!name || name === flow) return;
-      try {
-        const r = await api('POST', '/flows/rename', { flow, name });
-        r.campaigns.forEach(upsertCampaign);
-      } catch (err) { toast(err.message, 'error'); }
+    if (act === 'proj') {
+      S.messages.project = btn.dataset.proj;
+      localStorage.setItem('cs.project', S.messages.project);
+      this.update(el);
+      return;
+    }
+    if (act === 'proj-new') { openNewProject(); return; }
+    if (act === 'folder') {
+      showProject('all');
+      showFolder(btn.dataset.folder);
+      this.update(el);
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (act === 'folder-home') { showProject('all'); showFolder(null); this.update(el); return; }
+    if (act === 'folder-new') { openNewFolder(); return; }
+    if (act === 'folder-edit') { if (openFolder()) openFolderSettings(openFolder()); return; }
+    if (act === 'proj-edit') { if (openProject()) openProjectSettings(openProject()); return; }
+    if (act === 'proj-import') {
+      if (S.imp) S.imp.project = openProject();
+      location.hash = '#/import';
+      return;
+    }
+    if (act === 'view') {
+      S.messages.view = btn.dataset.view === 'list' ? 'list' : 'cards';
+      localStorage.setItem('cs.view', S.messages.view);
+      this.update(el);
+      return;
+    }
+    if (act === 'flow-settings') { openRoundSettings(flow); return; }
+    if (act === 'flow-next') { openNextRound(flow); return; }
+    if (act === 'flow-fold') {
+      const items = S.campaigns.filter((x) => x.flow === flow);
+      const open = S.messages.open.has(flow) ? S.messages.open.get(flow) : !roundOver(items);
+      S.messages.open.set(flow, !open);
+      this.update(el);
+      return;
+    }
+    if (act === 'reviewed') {
+      await withBusy(btn, async () => upsertCampaign(await api('POST', `/campaigns/${c.id}/reviewed`)));
       return;
     }
     if (act === 'flow-files') {
@@ -1085,6 +1805,9 @@ views.schedules = {
           body: `Every scheduled message in this flow will go out automatically at its time. Messages marked <b>Send now</b> only (like "after the Zoom ends") still wait for you.${(() => {
             const down = [...new Set(items.flatMap((x) => x.targets.map(numberOf)))].filter((id) => numState(id).status !== 'connected');
             return down.length ? `<br><br><b>${down.map((id) => esc(numLabel(id))).join(', ')} ${down.length === 1 ? 'is' : 'are'} not connected.</b> Connect before the first send time.` : '';
+          })()}${(() => {
+            const toCheck = items.filter((x) => x.review).length;
+            return toCheck ? `<br><br><b>${plural(toCheck, 'message')} still ${toCheck === 1 ? 'has' : 'have'} dates to check</b> (copied from the last round).` : '';
           })()}`,
           confirm: 'Turn on all',
         });
@@ -1682,7 +2405,7 @@ const SOURCE_LABEL = { drive: 'from Google Drive', image: 'picture in the doc', 
 
 views.import = {
   mount(el) {
-    S.imp ||= { mode: 'link', url: '', paste: { html: null, text: '' }, result: null, flow: '', targets: [], editing: new Set() };
+    S.imp ||= { mode: 'link', url: '', paste: { html: null, text: '' }, result: null, flow: '', project: openProject(), targets: [], editing: new Set() };
     el.innerHTML = `
       <div class="page-head">
         <div><h1>Import from Google Docs</h1>
@@ -1757,6 +2480,10 @@ views.import = {
           <div class="field"><span>Send to <small class="faint">(optional, you can do it later)</small></span>
             <div class="imp-targets">${S.imp.targets.length ? `<div>${targetsSummary(S.imp.targets)}</div>` : '<span class="muted">No groups chosen yet</span>'}
               <button type="button" class="btn btn-sm" data-act="targets">${icon('users', 'i-sm')}${S.imp.targets.length ? 'Change' : 'Choose groups'}</button></div></div>
+          <label class="field"><span>Project <small class="faint">(optional)</small></span>
+            <input type="text" data-in="project" maxlength="60" list="imp-projects" value="${esc(S.imp.project || '')}" placeholder="e.g. CRW">
+            ${projectOptions('imp-projects')}
+            <span class="hint">Keeps this round with the other rounds of the same webinar.</span></label>
         </div>
         ${r.docNotes.length ? `<p class="hint">Not part of a message: ${r.docNotes.slice(0, 3).map((n) => `“${esc(n.slice(0, 60))}”`).join(', ')}${r.docNotes.length > 3 ? '…' : ''}</p>` : ''}
       </section>
@@ -1843,6 +2570,8 @@ views.import = {
       S.imp.flow = t.value.trim();
       const exists = S.imp.result.flows.includes(S.imp.flow);
       $('#imp-flow-hint', el).innerHTML = exists ? `<b>${esc(S.imp.flow)}</b> already exists. The messages are added to it; ones with the same name are skipped.` : 'The messages are kept together under this name in Messages.';
+    } else if (t.dataset.in === 'project') {
+      S.imp.project = t.value.trim();
     } else if (t.dataset.f) {
       const m = this.msg(t);
       if (!m) return;
@@ -1918,8 +2647,10 @@ views.import = {
       if (!st.flow) { toast('Give the group a name first, e.g. CRW21.', 'error'); $('[data-in="flow"]', el)?.focus(); return; }
       const messages = st.result.messages.filter((m) => m.include).map((m) => ({ ...m, manual: m.manual || !!impPast(m) }));
       await withBusy(btn, async () => {
-        const r = await api('POST', '/import/create', { flow: st.flow, messages, targets: st.targets });
+        const r = await api('POST', '/import/create', { flow: st.flow, project: st.project, folder: openFolder() || '', messages, targets: st.targets });
         r.campaigns.forEach((c) => upsertCampaign(c));
+        applyOrg(r);
+        if (st.project) showProject(st.project);
         const files = r.campaigns.filter((c) => c.pendingMedia).length;
         const skipped = r.skipped.length ? ` Skipped ${r.skipped.length} (${r.skipped.slice(0, 2).map((x) => x.reason).join(', ')}).` : '';
         toast(`${plural(r.campaigns.length, 'message')} added to ${st.flow}, switched off.${files ? ` Getting ${plural(files, 'file')} from the doc…` : ''}${skipped}`);
@@ -2343,7 +3074,8 @@ const refreshStats = debounce(async () => {
 }, 800);
 const refreshCampaigns = debounce(async () => {
   try {
-    S.campaigns = (await api('GET', '/campaigns')).campaigns;
+    const r = applyOrg(await api('GET', '/campaigns'));
+    S.campaigns = r.campaigns;
     refresh('schedules');
   } catch { /* ignore */ }
 }, 1500);
@@ -2407,6 +3139,18 @@ function connectEvents() {
     S.campaigns = S.campaigns.filter((c) => c.id !== id);
     refresh('schedules');
   });
+  events.addEventListener('flows', (e) => {
+    S.flows = JSON.parse(e.data);
+    refresh('schedules');
+  });
+  events.addEventListener('projects', (e) => {
+    S.projects = JSON.parse(e.data);
+    refresh('schedules');
+  });
+  events.addEventListener('folders', (e) => {
+    applyOrg(JSON.parse(e.data));
+    refresh('schedules');
+  });
 }
 
 async function reloadAll() {
@@ -2414,6 +3158,10 @@ async function reloadAll() {
   Object.assign(S, { numbers: state.numbers, settings: state.settings, stats: state.stats, demo: state.demo, dataDir: state.dataDir });
   S.chatsBy = chats.byNumber;
   S.campaigns = campaigns.campaigns;
+  S.flows = campaigns.flows || {};
+  S.projects = campaigns.projects || [];
+  S.folders = campaigns.folders || [];
+  S.projectFolders = campaigns.projectFolders || {};
   renderChrome();
   if (current && current.name !== 'settings') {
     if (current.name === 'inbox') views.inbox.load(current.el);

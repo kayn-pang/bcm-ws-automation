@@ -16,6 +16,7 @@ import { WhatsAppHub, MAIN_NUMBER } from './whatsapp/hub.js';
 import { parseDocument } from './docimport/parse.js';
 import { ImportError, fetchGoogleDoc, downloadDriveFile, downloadImage } from './docimport/fetch.js';
 import { prepareForWhatsApp } from './media/prepare.js';
+import { TIME_RE, isValidDate, daysBetween, addDays, shiftNameDates, shiftTextDates, nextRoundName, projectFromName, guessWebinar } from './rounds.js';
 
 const SESSION_COOKIE = 'cs_session';
 const MAX_UPLOAD_MB = 64;
@@ -91,6 +92,25 @@ export async function createApp({ config, paths, logger }) {
   // Remember the last known list of groups per number so messages can be edited while offline.
   if (!store.data.chatsByNumber) {
     store.data.chatsByNumber = store.data.chatsCache ? { [MAIN_NUMBER]: store.data.chatsCache } : {};
+    store.touch();
+  }
+  // Per flow (one round of a campaign): its project and webinar date. Keyed by the flow's name.
+  if (!store.data.flows) {
+    store.data.flows = {};
+    store.touch();
+  }
+  // Projects made on their own, so one can exist before it has any rounds.
+  if (!store.data.projects) {
+    store.data.projects = [];
+    store.touch();
+  }
+  // Folders: the big groups (e.g. BCM, Hero Ladies). A project sits in one folder or none.
+  if (!store.data.folders) {
+    store.data.folders = [];
+    store.touch();
+  }
+  if (!store.data.projectFolders) {
+    store.data.projectFolders = {};
     store.touch();
   }
   const numberOf = (t) => t.numberId || MAIN_NUMBER;
@@ -270,6 +290,9 @@ export async function createApp({ config, paths, logger }) {
       delivery: send('delivery'),
       campaign: (c) => send('campaign')(serializeCampaign(c)),
       campaignDeleted: send('campaignDeleted'),
+      flows: send('flows'),
+      projects: send('projects'),
+      folders: send('folders'),
     };
     for (const [event, fn] of Object.entries(handlers)) bus.on(event, fn);
     const ping = setInterval(() => res.write(': ping\n\n'), 25000);
@@ -481,9 +504,151 @@ export async function createApp({ config, paths, logger }) {
     return targets;
   }
 
+  /** Project and webinar of every flow that still has messages. */
+  const flowsInfo = () => {
+    const names = new Set(store.campaigns.map((c) => c.flow).filter(Boolean));
+    return Object.fromEntries([...names].map((n) => [n, store.data.flows[n] || {}]));
+  };
+  /** Every project: the ones made on their own and the ones rounds are in. */
+  const projectsInfo = () => [...new Set([
+    ...store.data.projects,
+    ...Object.values(flowsInfo()).map((f) => f.project).filter(Boolean),
+  ])].sort((a, b) => a.localeCompare(b));
+  const rememberProject = (name) => {
+    if (name && !store.data.projects.includes(name)) store.data.projects.push(name);
+  };
+  const foldersInfo = () => ({
+    folders: [...store.data.folders].sort((a, b) => a.localeCompare(b)),
+    // which folder each project is in; projects in none are left out
+    projectFolders: Object.fromEntries(Object.entries(store.data.projectFolders)
+      .filter(([p, f]) => projectsInfo().includes(p) && store.data.folders.includes(f))),
+  });
+  /** A project made while a folder was open goes into it, unless it is already in one. */
+  const placeProject = (project, folder) => {
+    if (project && folder && store.data.folders.includes(folder) && !store.data.projectFolders[project]) {
+      store.data.projectFolders[project] = folder;
+    }
+  };
+  const flowsChanged = () => {
+    store.touch();
+    bus.emit('flows', flowsInfo());
+    bus.emit('projects', projectsInfo());
+    bus.emit('folders', foldersInfo());
+  };
+  const setFlowProject = (flow, project) => {
+    store.data.flows[flow] = { ...(store.data.flows[flow] || {}), project, updatedAt: new Date().toISOString() };
+    rememberProject(project);
+  };
+
   api.get('/campaigns', (req, res) => {
     const list = [...store.campaigns].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    res.json({ campaigns: list.map(serializeCampaign) });
+    res.json({ campaigns: list.map(serializeCampaign), flows: flowsInfo(), projects: projectsInfo(), ...foldersInfo() });
+  });
+
+  // ---------- projects: the rounds of one webinar series ----------
+  const projectName = (v) => {
+    const name = cleanFlow(v);
+    if (!name) throw bad('Give the project a name, e.g. CRW.');
+    return name;
+  };
+  const projectReply = () => ({ projects: projectsInfo(), flows: flowsInfo(), ...foldersInfo() });
+  /** '' for "no folder", else a folder that exists. */
+  const existingFolder = (v) => {
+    const name = cleanFlow(v);
+    if (name && !store.data.folders.includes(name)) throw new HttpError(404, `There is no folder called ${name}.`);
+    return name;
+  };
+
+  api.post('/projects', (req, res) => {
+    const name = projectName(req.body?.name);
+    if (projectsInfo().includes(name)) throw bad(`There is already a project called ${name}.`);
+    const folder = existingFolder(req.body?.folder);
+    rememberProject(name);
+    placeProject(name, folder);
+    flowsChanged();
+    logger.info({ project: name, by: req.user.username }, 'project created');
+    res.status(201).json(projectReply());
+  });
+
+  api.post('/projects/rename', (req, res) => {
+    const from = projectName(req.body?.name);
+    const to = projectName(req.body?.to);
+    if (!projectsInfo().includes(from)) throw new HttpError(404, 'Project not found.');
+    if (to !== from && projectsInfo().includes(to)) throw bad(`There is already a project called ${to}.`);
+    store.data.projects = store.data.projects.map((p) => (p === from ? to : p));
+    rememberProject(to);
+    for (const meta of Object.values(store.data.flows)) if (meta.project === from) meta.project = to;
+    if (to !== from && store.data.projectFolders[from]) {
+      store.data.projectFolders[to] = store.data.projectFolders[from];
+      delete store.data.projectFolders[from];
+    }
+    flowsChanged();
+    res.json(projectReply());
+  });
+
+  // Move a project into a folder, or out of every folder (folder: '').
+  api.post('/projects/folder', (req, res) => {
+    const name = projectName(req.body?.project);
+    if (!projectsInfo().includes(name)) throw new HttpError(404, 'Project not found.');
+    const folder = existingFolder(req.body?.folder);
+    if (folder) store.data.projectFolders[name] = folder;
+    else delete store.data.projectFolders[name];
+    flowsChanged();
+    res.json(projectReply());
+  });
+
+  // Deleting a project keeps its rounds and messages: they are just no longer in a project.
+  api.post('/projects/delete', (req, res) => {
+    const name = projectName(req.body?.name);
+    store.data.projects = store.data.projects.filter((p) => p !== name);
+    delete store.data.projectFolders[name];
+    let rounds = 0;
+    for (const meta of Object.values(store.data.flows)) if (meta.project === name) { meta.project = null; rounds += 1; }
+    flowsChanged();
+    logger.info({ project: name, rounds, by: req.user.username }, 'project deleted');
+    res.json(projectReply());
+  });
+
+  // ---------- folders: the big groups projects sit in (e.g. BCM, Hero Ladies) ----------
+  const folderName = (v) => {
+    const name = cleanFlow(v);
+    if (!name) throw bad('Give the folder a name, e.g. Hero Ladies.');
+    return name;
+  };
+  const folderTaken = (name, except) => store.data.folders.some((f) => f !== except && f.toLowerCase() === name.toLowerCase());
+
+  api.post('/folders', (req, res) => {
+    const name = folderName(req.body?.name);
+    if (folderTaken(name)) throw bad(`There is already a folder called ${name}.`);
+    store.data.folders.push(name);
+    const known = projectsInfo();
+    for (const p of Array.isArray(req.body?.projects) ? req.body.projects : []) {
+      if (known.includes(p)) store.data.projectFolders[p] = name;
+    }
+    flowsChanged();
+    logger.info({ folder: name, by: req.user.username }, 'folder created');
+    res.status(201).json(projectReply());
+  });
+
+  api.post('/folders/rename', (req, res) => {
+    const from = folderName(req.body?.name);
+    const to = folderName(req.body?.to);
+    if (!store.data.folders.includes(from)) throw new HttpError(404, 'Folder not found.');
+    if (folderTaken(to, from)) throw bad(`There is already a folder called ${to}.`);
+    store.data.folders = store.data.folders.map((f) => (f === from ? to : f));
+    for (const [p, f] of Object.entries(store.data.projectFolders)) if (f === from) store.data.projectFolders[p] = to;
+    flowsChanged();
+    res.json(projectReply());
+  });
+
+  // Deleting a folder keeps its projects, rounds and messages: the projects are just in no folder.
+  api.post('/folders/delete', (req, res) => {
+    const name = folderName(req.body?.name);
+    store.data.folders = store.data.folders.filter((f) => f !== name);
+    for (const [p, f] of Object.entries(store.data.projectFolders)) if (f === name) delete store.data.projectFolders[p];
+    flowsChanged();
+    logger.info({ folder: name, by: req.user.username }, 'folder deleted');
+    res.json(projectReply());
   });
 
   api.post('/schedule/preview', (req, res) => {
@@ -527,7 +692,8 @@ export async function createApp({ config, paths, logger }) {
     const input = parseCampaign(req.body);
     const candidate = { ...campaign, ...input };
     assertHasFutureRun(candidate);
-    Object.assign(campaign, input, { updatedAt: new Date().toISOString() });
+    // Saving a message from the editor means someone looked at it: its "check the dates" note goes.
+    Object.assign(campaign, input, { review: null, updatedAt: new Date().toISOString() });
     if (campaign.message.mediaId) Object.assign(campaign, { mediaSource: null, mediaStatus: null, mediaError: null });
     scheduler.reschedule(campaign);
     if (req.body?.sendNow) { assertHasGroups(campaign); scheduler.runNow(campaign); }
@@ -581,17 +747,153 @@ export async function createApp({ config, paths, logger }) {
     res.json({ campaigns: list.map(serializeCampaign) });
   });
 
-  api.post('/flows/rename', (req, res) => {
-    const list = flowCampaigns(req.body?.flow);
-    const name = cleanFlow(req.body?.name);
-    if (!name) throw bad('Give the group a name.');
+  const renameFlow = (list, name) => {
+    const old = list[0].flow;
+    if (name === old) return;
+    // its project and webinar move along, unless it is joining a group that has its own
+    if (store.data.flows[old] && !store.data.flows[name]) store.data.flows[name] = store.data.flows[old];
+    delete store.data.flows[old];
     for (const c of list) {
       c.flow = name;
       c.updatedAt = new Date().toISOString();
       bus.emit('campaign', c);
     }
+  };
+
+  api.post('/flows/rename', (req, res) => {
+    const list = flowCampaigns(req.body?.flow);
+    const name = cleanFlow(req.body?.name);
+    if (!name) throw bad('Give the group a name.');
+    renameFlow(list, name);
+    flowsChanged();
+    res.json({ campaigns: list.map(serializeCampaign), flows: flowsInfo() });
+  });
+
+  // ---------- rounds: a flow's project and webinar, and planning the next round ----------
+  const optDate = (v, label) => {
+    if (v == null || v === '') return null;
+    if (!isValidDate(String(v))) throw bad(`${label} is not a valid date.`);
+    return String(v);
+  };
+  const optTime = (v, label) => {
+    if (v == null || v === '') return null;
+    if (!TIME_RE.test(String(v))) throw bad(`${label} is not a valid time (use HH:MM, 24-hour).`);
+    return String(v);
+  };
+  // send order: dated messages by date and time, repeating ones after, "Send now only" last
+  const sendKey = (c) => (c.schedule.type === 'once' ? `${c.schedule.date} ${c.schedule.times[0]}` : c.schedule.type === 'manual' ? `9999 ${c.createdAt}` : `5000 ${c.createdAt}`);
+
+  // Name, project and webinar of one round.
+  api.post('/flows/settings', (req, res) => {
+    const body = req.body || {};
+    const list = flowCampaigns(body.flow);
+    const old = list[0].flow;
+    const name = cleanFlow(body.name) || old;
+    if (name !== old && store.campaigns.some((c) => c.flow === name)) throw bad(`There is already a group called ${name}. Pick another name.`);
+    const meta = { ...(store.data.flows[old] || {}) };
+    if ('project' in body) {
+      meta.project = cleanFlow(body.project) || null;
+      rememberProject(meta.project);
+    }
+    if ('webinarDate' in body) meta.webinarDate = optDate(body.webinarDate, 'The webinar date');
+    if ('webinarTime' in body) meta.webinarTime = optTime(body.webinarTime, 'The webinar time');
+    meta.updatedAt = new Date().toISOString();
+    renameFlow(list, name);
+    store.data.flows[name] = meta;
+    flowsChanged();
+    logger.info({ flow: name, renamedFrom: name !== old ? old : undefined, project: meta.project, webinar: meta.webinarDate, by: req.user.username }, 'round settings saved');
+    res.json({ flow: name, flows: flowsInfo(), campaigns: list.map(serializeCampaign) });
+  });
+
+  /**
+   * Copy a round for the next webinar. Every message moves by as many days as the webinar
+   * moves, keeping its clock time, so the sequence stays the same. With dryRun nothing is
+   * saved: it returns what would be created, for the preview.
+   */
+  api.post('/flows/next-round', (req, res) => {
+    const body = req.body || {};
+    const src = [...flowCampaigns(body.from)].sort((a, b) => sendKey(a).localeCompare(sendKey(b)));
+    const from = src[0].flow;
+    const meta = store.data.flows[from] || {};
+    const taken = new Set(store.campaigns.map((c) => c.flow).filter(Boolean));
+    const guess = meta.webinarDate ? null : guessWebinar(src);
+    const fromWebinar = {
+      date: optDate(body.fromWebinarDate, `The webinar date of ${from}`) || meta.webinarDate || guess?.date || null,
+      time: optTime(body.fromWebinarTime, `The webinar time of ${from}`) || meta.webinarTime || guess?.time || null,
+    };
+    const webinarDate = optDate(body.webinarDate, 'The next webinar date');
+    const webinarTime = optTime(body.webinarTime, 'The next webinar time') || fromWebinar.time;
+    const suggest = { name: nextRoundName(from, taken), project: meta.project || projectFromName(from) };
+    const days = fromWebinar.date && webinarDate ? daysBetween(fromWebinar.date, webinarDate) : null;
+    const own = body.changes && typeof body.changes === 'object' ? body.changes : {};
+
+    const rows = src.map((c) => {
+      const row = {
+        id: c.id, name: c.name, type: c.schedule.type,
+        date: c.schedule.date || null, time: c.schedule.times?.[0] || null,
+        hasMedia: !!c.message.mediaId, pendingMedia: c.pendingMedia || null,
+      };
+      if (days === null) return row;
+      const text = shiftTextDates(c.message.text, fromWebinar.date, days);
+      const once = c.schedule.type === 'once';
+      return {
+        ...row,
+        newName: shiftNameDates(c.name, fromWebinar.date, days).slice(0, 120),
+        newDate: once ? optDate(own[c.id]?.date, `The date of ${c.name}`) || addDays(c.schedule.date, days) : null,
+        newTime: once ? optTime(own[c.id]?.time, `The time of ${c.name}`) || row.time : null,
+        text: text.text, textChanges: text.changes, unsure: text.unsure,
+      };
+    });
+    if (body.dryRun) return res.json({ from, fromWebinar, guessed: !!guess, suggest, days, rows });
+
+    if (!fromWebinar.date) throw bad(`Set the webinar date of ${from} first, so each message moves by the right number of days.`);
+    if (!webinarDate) throw bad('Pick the date of the next webinar.');
+    const name = cleanFlow(body.name) || suggest.name;
+    if (taken.has(name)) throw bad(`There is already a group called ${name}. Pick another name.`);
+    const project = 'project' in body ? cleanFlow(body.project) || null : suggest.project;
+    const targets = resolveTargets(body.targets);
+    const now = new Date().toISOString();
+
+    const created = src.map((c, i) => {
+      const r = rows[i];
+      const copy = {
+        ...structuredClone(c),
+        id: newId('c_'), name: r.newName, flow: name, active: false,
+        message: { ...structuredClone(c.message), text: r.text },
+        schedule: c.schedule.type === 'once' ? { type: 'once', date: r.newDate, times: [r.newTime] } : structuredClone(c.schedule),
+        targets: structuredClone(targets),
+        review: r.textChanges.length || r.unsure.length ? { from, changes: r.textChanges, unsure: r.unsure } : null,
+        nextRunAt: null, lastRunAt: null, lastRunId: null, runCount: 0, createdAt: now, updatedAt: now,
+        mediaStatus: null,
+        // a file still being prepared belongs to the original only
+        mediaSource: c.mediaSource?.type === 'file' ? null : structuredClone(c.mediaSource ?? null),
+      };
+      store.campaigns.push(copy);
+      bus.emit('campaign', copy);
+      return copy;
+    });
+    store.data.flows[name] = { project, webinarDate, webinarTime, from, createdAt: now, updatedAt: now };
+    rememberProject(project);
+    // keep both rounds in one project, and remember the webinar date used for the old round
+    store.data.flows[from] = {
+      ...meta,
+      project: meta.project || project,
+      webinarDate: meta.webinarDate || fromWebinar.date,
+      webinarTime: meta.webinarTime || fromWebinar.time,
+    };
+    flowsChanged();
+    logger.info({ from, flow: name, days, messages: created.length, ...describeTargets(targets), by: req.user.username }, 'next round planned');
+    res.status(201).json({ flow: name, flows: flowsInfo(), campaigns: created.map(serializeCampaign) });
+  });
+
+  // "I checked the dates in this message."
+  api.post('/campaigns/:id/reviewed', (req, res) => {
+    const campaign = findCampaign(req.params.id);
+    campaign.review = null;
+    campaign.updatedAt = new Date().toISOString();
     store.touch();
-    res.json({ campaigns: list.map(serializeCampaign) });
+    bus.emit('campaign', campaign);
+    res.json(serializeCampaign(campaign));
   });
 
   // ---------- several selected messages at once ----------
@@ -611,9 +913,13 @@ export async function createApp({ config, paths, logger }) {
       c.updatedAt = new Date().toISOString();
       bus.emit('campaign', c);
     }
-    store.touch();
+    // grouped while looking at a project: a new round goes into that project
+    const project = cleanFlow(req.body?.project) || null;
+    if (flow && project && !store.data.flows[flow]?.project) setFlowProject(flow, project);
+    placeProject(project, cleanFlow(req.body?.folder));
+    flowsChanged();
     logger.info({ flow, messages: list.length, by: req.user.username }, flow ? 'messages grouped' : 'messages ungrouped');
-    res.json({ campaigns: list.map(serializeCampaign) });
+    res.json({ campaigns: list.map(serializeCampaign), flows: flowsInfo(), projects: projectsInfo(), ...foldersInfo() });
   });
 
   api.post('/campaigns/targets', (req, res) => {
@@ -779,10 +1085,14 @@ export async function createApp({ config, paths, logger }) {
       created.push(campaign);
       scheduler.reschedule(campaign);
     }
-    store.touch();
+    // imported into a project: the round joins it (a round already in another project stays there)
+    const project = cleanFlow(req.body?.project) || null;
+    if (project && created.length && !store.data.flows[flow]?.project) setFlowProject(flow, project);
+    if (created.length) placeProject(project, cleanFlow(req.body?.folder));
+    flowsChanged();
     queueMedia(created.filter((c) => c.mediaSource).map((c) => c.id));
-    logger.info({ flow, created: created.length, skipped: skipped.length, ...describeTargets(targets), by: req.user.username }, 'messages imported from Google Docs');
-    res.status(201).json({ campaigns: created.map(serializeCampaign), skipped });
+    logger.info({ flow, project, created: created.length, skipped: skipped.length, ...describeTargets(targets), by: req.user.username }, 'messages imported from Google Docs');
+    res.status(201).json({ campaigns: created.map(serializeCampaign), skipped, ...projectReply() });
   });
 
   api.post('/campaigns/:id/fetch-media', (req, res) => {

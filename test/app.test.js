@@ -387,3 +387,139 @@ test('import from a Google Docs link: messages arrive switched off, files downlo
     globalThis.fetch = realFetch;
   }
 });
+
+test('plan the next round: the sequence moves with the webinar, switched off, in the same project', async () => {
+  const make = async (name, schedule, text = name) => (await app.call('POST', '/campaigns', { name, flow: 'CRW21', message: { text }, schedule, targets: [], active: false })).body;
+  const remind = await make('05 · 23 Nov 8pm · 還有 2 日', { type: 'once', date: '2030-11-23', times: ['20:00'] }, '11月25日（星期一）晚上8點見！');
+  const live = await make('10 · 25 Nov 7:45pm · LIVE 開始', { type: 'once', date: '2030-11-25', times: ['19:45'] }, 'LIVE 開始！');
+  const after = await make('11 · 25 Nov after Zoom ends', { type: 'manual' });
+
+  // nothing given yet: suggestions, and the webinar guessed from the LIVE message
+  const first = await app.call('POST', '/flows/next-round', { from: 'CRW21', dryRun: true });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.suggest, { name: 'CRW22', project: 'CRW' });
+  assert.deepEqual(first.body.fromWebinar, { date: '2030-11-25', time: '19:45' });
+  assert.equal(first.body.guessed, true);
+  assert.deepEqual(first.body.rows.map((r) => r.id), [remind.id, live.id, after.id]); // send order
+  assert.equal(first.body.rows[0].newDate, undefined);
+
+  // a webinar one week later moves every dated message by 7 days, names and text too
+  const preview = await app.call('POST', '/flows/next-round', { from: 'CRW21', dryRun: true, webinarDate: '2030-12-02' });
+  assert.equal(preview.body.days, 7);
+  const [r0, r1, r2] = preview.body.rows;
+  assert.deepEqual([r0.newDate, r0.newTime, r0.newName], ['2030-11-30', '20:00', '05 · 30 Nov 8pm · 還有 2 日']);
+  assert.equal(r0.text, '12月2日（星期一）晚上8點見！');
+  assert.deepEqual(r0.textChanges, [{ from: '11月25日（星期一）', to: '12月2日（星期一）' }]);
+  assert.equal(r1.newDate, '2030-12-02');
+  assert.deepEqual([r2.newDate, r2.newName], [null, '11 · 2 Dec after Zoom ends']);
+  assert.equal((await app.call('GET', '/campaigns')).body.campaigns.filter((c) => c.flow === 'CRW22').length, 0, 'a preview saves nothing');
+
+  assert.equal((await app.call('POST', '/flows/next-round', { from: 'CRW21' })).status, 400, 'needs the next webinar date');
+  assert.equal((await app.call('POST', '/flows/next-round', { from: 'CRW21', webinarDate: '2030-02-30' })).status, 400);
+  assert.equal((await app.call('POST', '/flows/next-round', { from: 'CRW21', webinarDate: '2030-12-02', name: 'CRW21' })).status, 400, 'name taken');
+
+  const made = await app.call('POST', '/flows/next-round', {
+    from: 'CRW21', webinarDate: '2030-12-02', webinarTime: '20:00',
+    targets: [{ id: ANNOUNCE, numberId: 'main' }],
+    changes: { [live.id]: { time: '20:00' } }, // moved by hand in the preview
+  });
+  assert.equal(made.status, 201);
+  assert.equal(made.body.flow, 'CRW22');
+  const round = made.body.campaigns;
+  assert.equal(round.length, 3);
+  assert.ok(round.every((c) => c.flow === 'CRW22' && c.active === false && c.targets.length === 1 && c.targets[0].id === ANNOUNCE));
+  assert.deepEqual(round.map((c) => c.schedule), [
+    { type: 'once', date: '2030-11-30', times: ['20:00'] },
+    { type: 'once', date: '2030-12-02', times: ['20:00'] },
+    { type: 'manual' },
+  ]);
+  assert.equal(round[0].review.from, 'CRW21');
+  assert.equal(round[1].review, null);
+  assert.deepEqual(made.body.flows.CRW22, { ...made.body.flows.CRW22, project: 'CRW', webinarDate: '2030-12-02', webinarTime: '20:00', from: 'CRW21' });
+  assert.deepEqual([made.body.flows.CRW21.project, made.body.flows.CRW21.webinarDate], ['CRW', '2030-11-25']);
+  // the old round is untouched
+  const old = (await app.call('GET', '/campaigns')).body.campaigns.find((c) => c.id === remind.id);
+  assert.equal(old.schedule.date, '2030-11-23');
+
+  // checked the text: the note goes
+  assert.equal((await app.call('POST', `/campaigns/${round[0].id}/reviewed`)).body.review, null);
+
+  // groups are set: the whole round can be switched on
+  const on = await app.call('POST', '/flows/toggle', { flow: 'CRW22', active: true });
+  assert.equal(on.body.campaigns.filter((c) => c.active).length, 2);
+
+  // rename, change project and webinar in one go
+  const set = await app.call('POST', '/flows/settings', { flow: 'CRW22', name: 'CRW 22', project: 'Couples', webinarDate: '2030-12-03', webinarTime: '' });
+  assert.equal(set.status, 200);
+  assert.equal(set.body.flows.CRW22, undefined);
+  assert.deepEqual([set.body.flows['CRW 22'].project, set.body.flows['CRW 22'].webinarDate, set.body.flows['CRW 22'].webinarTime], ['Couples', '2030-12-03', null]);
+  assert.equal((await app.call('POST', '/flows/settings', { flow: 'CRW 22', name: 'CRW21' })).status, 400, 'would merge two rounds');
+  assert.equal((await app.call('POST', '/flows/settings', { flow: 'CRW 22', webinarTime: '25:00' })).status, 400);
+
+  const ids = (await app.call('GET', '/campaigns')).body.campaigns.filter((c) => ['CRW21', 'CRW 22'].includes(c.flow)).map((c) => c.id);
+  await app.call('POST', '/campaigns/delete', { ids });
+});
+
+test('projects: make an empty one, fill it, rename it, delete it without losing messages', async () => {
+  assert.equal((await app.call('POST', '/projects', { name: '  ' })).status, 400);
+  const made = await app.call('POST', '/projects', { name: 'Launch 2031' });
+  assert.equal(made.status, 201);
+  assert.ok(made.body.projects.includes('Launch 2031'), 'an empty project is kept');
+  assert.equal((await app.call('POST', '/projects', { name: 'Launch 2031' })).status, 400, 'no duplicates');
+  assert.ok((await app.call('GET', '/campaigns')).body.projects.includes('Launch 2031'));
+
+  // messages grouped while looking at the project become a round in it
+  const msg = (await app.call('POST', '/campaigns', { name: 'Hello', message: { text: 'hi' }, schedule: { type: 'manual' }, targets: [], active: false })).body;
+  const grouped = await app.call('POST', '/campaigns/group', { ids: [msg.id], flow: 'L1', project: 'Launch 2031' });
+  assert.equal(grouped.body.flows.L1.project, 'Launch 2031');
+
+  const renamed = await app.call('POST', '/projects/rename', { name: 'Launch 2031', to: 'Launch' });
+  assert.equal(renamed.status, 200);
+  assert.deepEqual([renamed.body.projects.includes('Launch 2031'), renamed.body.projects.includes('Launch'), renamed.body.flows.L1.project], [false, true, 'Launch']);
+
+  const gone = await app.call('POST', '/projects/delete', { name: 'Launch' });
+  assert.equal(gone.body.projects.includes('Launch'), false);
+  assert.equal(gone.body.flows.L1.project, null);
+  assert.ok((await app.call('GET', '/campaigns')).body.campaigns.some((c) => c.id === msg.id), 'messages are kept');
+  await app.call('POST', '/campaigns/delete', { ids: [msg.id] });
+});
+
+test('folders: projects sit in a folder; rename, move and delete keep everything else', async () => {
+  assert.equal((await app.call('POST', '/folders', { name: ' ' })).status, 400);
+  await app.call('POST', '/projects', { name: 'CRWx' });
+  const made = await app.call('POST', '/folders', { name: 'Hero Ladies', projects: ['CRWx'] });
+  assert.equal(made.status, 201);
+  assert.ok(made.body.folders.includes('Hero Ladies'));
+  assert.equal(made.body.projectFolders.CRWx, 'Hero Ladies');
+  assert.equal((await app.call('POST', '/folders', { name: 'hero ladies' })).status, 400, 'no duplicates, any case');
+  await app.call('POST', '/folders', { name: 'BCM' });
+
+  // a project made while a folder is open goes into it; a folder that doesn't exist is refused
+  assert.equal((await app.call('POST', '/projects', { name: 'Money', folder: 'BCM' })).body.projectFolders.Money, 'BCM');
+  assert.equal((await app.call('POST', '/projects', { name: 'Nope', folder: 'Missing' })).status, 404);
+
+  // a new project from "Put in a group" inside a folder lands in that folder
+  const msg = (await app.call('POST', '/campaigns', { name: 'Hi', message: { text: 'hi' }, schedule: { type: 'manual' }, targets: [], active: false })).body;
+  const grouped = await app.call('POST', '/campaigns/group', { ids: [msg.id], flow: 'W1', project: 'Wealth', folder: 'BCM' });
+  assert.equal(grouped.body.projectFolders.Wealth, 'BCM');
+
+  // move a project between folders and out of all of them
+  assert.equal((await app.call('POST', '/projects/folder', { project: 'Money', folder: 'Hero Ladies' })).body.projectFolders.Money, 'Hero Ladies');
+  assert.equal((await app.call('POST', '/projects/folder', { project: 'Money', folder: '' })).body.projectFolders.Money, undefined);
+
+  // renaming a project keeps its folder; renaming a folder keeps its projects
+  assert.equal((await app.call('POST', '/projects/rename', { name: 'CRWx', to: 'CRWy' })).body.projectFolders.CRWy, 'Hero Ladies');
+  const renamed = await app.call('POST', '/folders/rename', { name: 'Hero Ladies', to: 'HL' });
+  assert.deepEqual([renamed.body.folders.includes('HL'), renamed.body.projectFolders.CRWy], [true, 'HL']);
+
+  // deleting a folder keeps its projects, now in no folder
+  const gone = await app.call('POST', '/folders/delete', { name: 'BCM' });
+  assert.equal(gone.body.folders.includes('BCM'), false);
+  assert.ok(gone.body.projects.includes('Wealth'));
+  assert.equal(gone.body.projectFolders.Wealth, undefined);
+  assert.equal(gone.body.flows.W1.project, 'Wealth');
+
+  for (const p of ['CRWy', 'Money', 'Wealth']) await app.call('POST', '/projects/delete', { name: p });
+  await app.call('POST', '/folders/delete', { name: 'HL' });
+  await app.call('POST', '/campaigns/delete', { ids: [msg.id] });
+});
